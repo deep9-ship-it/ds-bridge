@@ -1,0 +1,5 @@
+node_modules/
+bridge-stats.json
+bridge-stats.json.tmp
+.env
+*.log
