@@ -1,0 +1,2332 @@
+"use strict";
+
+const http = require("http");
+const https = require("https");
+const tls = require("tls");
+const net = require("net");
+const os = require("os");
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+const { URL } = require("url");
+
+// ============================================================================
+// 1. CONFIGURATION (HashVault EU Auto-Geo + Proxy Support + API v3 + Discord)
+// ============================================================================
+const WALLET_ADDRESS =
+	process.env.WALLET_ADDRESS ||
+	"46yqZGEEPav4qYd7Rh3g3WEC4BjWapEsQcKKnnau7TRQK4jj2aCLnMTcLPf9ymTxz4ZqTPsknwVnE9kxa1dVGUv4QfKGxci";
+
+const DEFAULT_ENDPOINTS = [
+	{ host: process.env.POOL_HOST || "pool.hashvault.pro", port: Number(process.env.POOL_PORT) || 443, tls: true, label: "HashVault-Pro" },
+	{ host: "pool.hashvault.sh", port: 443, tls: true, label: "HashVault-SH" },
+	{ host: "pool.hashvault.pro", port: 80, tls: false, label: "HashVault-Pro-80" },
+	{ host: "pool.hashvault.sh", port: 80, tls: false, label: "HashVault-SH-80" },
+];
+
+if (process.env.USE_PROXY === "true") {
+	DEFAULT_ENDPOINTS.unshift({
+		host: process.env.PROXY_HOST || "127.0.0.1",
+		port: Number(process.env.PROXY_PORT) || 3333,
+		tls: false,
+		label: "XMRig-Proxy",
+	});
+}
+
+const CONFIG = {
+	HttpHost: process.env.BIND_HOST || "0.0.0.0",
+	HttpPort: Number(process.env.PORT) || 8080,
+
+	AuthKey: process.env.BRIDGE_KEY !== undefined && process.env.BRIDGE_KEY !== "" ? process.env.BRIDGE_KEY : "DSproject-74928163",
+	MaxSkewSec: 120,
+	MaxReplayEntries: 5000,
+	MaxBodyBytes: 32768,
+	MaxWorkers: 250,
+	MaxConnections: 128,
+	HttpTimeoutMs: 8000,
+	MaxPlausibleHps: 5000000,
+
+	PoolEndpoints: DEFAULT_ENDPOINTS,
+	PoolTlsFingerprint: (process.env.POOL_TLS_FINGERPRINT || "").replace(/[^0-9a-fA-F]/g, "").toLowerCase(),
+	WalletAddress: WALLET_ADDRESS,
+	PoolUser: process.env.POOL_USER || WALLET_ADDRESS,
+	PoolPass: process.env.POOL_PASS || "MIO",
+	ConnectOnDeviceOnly: process.env.CONNECT_ON_DEVICE !== "false",
+	PoolConnectTimeoutMs: 8000,
+	PoolIdleDisconnectMs: 90000,
+	KeepaliveIntervalMs: 45000,
+	ReconnectBaseMs: 5000,
+	ReconnectMaxMs: 60000,
+
+	HashVaultApiEnabled: process.env.HV_API_ENABLED !== "false",
+	HashVaultApiUrl: `https://api.hashvault.sh/v3/monero/wallet/${WALLET_ADDRESS}/stats?workers=true&poolType=false`,
+	HashVaultApiIntervalMs: 60000,
+
+	DiscordWebhook: process.env.DISCORD_WEBHOOK || "",
+	DiscordFlushIntervalMs: 2000,
+	DiscordSummaryIntervalMs: Number(process.env.DISCORD_SUMMARY_MS) || 300000,
+
+	DashboardIntervalMs: 3000,
+	FiveMinBuckets: 100,
+	WorkerOfflineAfterMs: 30000,
+	WorkerPruneAfterMs: 3600000,
+	NonceLeaseSize: 5000000,
+
+	StatsFile: path.join(__dirname, "bridge-stats.json"),
+	AutoSaveIntervalMs: 60000,
+};
+
+// ============================================================================
+// 2. ANSI COLORS & SANITIZATION UTILITIES
+// ============================================================================
+const C = {
+	Reset: "\x1b[0m",
+	Bold: "\x1b[1m",
+	Dim: "\x1b[90m",
+	Red: "\x1b[91m",
+	Green: "\x1b[92m",
+	Yellow: "\x1b[93m",
+	Blue: "\x1b[94m",
+	Magenta: "\x1b[95m",
+	Cyan: "\x1b[96m",
+	White: "\x1b[97m",
+};
+
+const ANSI_REGEX = /\x1b\[[0-9;]*m/g;
+
+function stripAnsi(str) {
+	return String(str).replace(ANSI_REGEX, "");
+}
+
+function visibleLength(str) {
+	return stripAnsi(str).length;
+}
+
+function padRightVisible(str, width) {
+	const len = visibleLength(str);
+	if (len >= width) return str;
+	return str + " ".repeat(width - len);
+}
+
+function padLeftVisible(str, width) {
+	const len = visibleLength(str);
+	if (len >= width) return str;
+	return " ".repeat(width - len) + str;
+}
+
+function clipVisible(str, maxWidth) {
+	if (maxWidth <= 0) return "";
+	let out = "";
+	let visCount = 0;
+	let i = 0;
+	while (i < str.length && visCount < maxWidth) {
+		if (str[i] === "\x1b") {
+			const match = str.slice(i).match(/^\x1b\[[0-9;]*m/);
+			if (match) {
+				out += match[0];
+				i += match[0].length;
+				continue;
+			}
+		}
+		out += str[i];
+		visCount += 1;
+		i += 1;
+	}
+	return out + C.Reset;
+}
+
+function sanitizeText(raw, maxLen = 96) {
+	return String(raw || "")
+		.replace(/[\x00-\x1F\x7F]/g, " ")
+		.replace(/\s+/g, " ")
+		.trim()
+		.slice(0, maxLen);
+}
+
+function sanitizeId(raw, maxLen = 48) {
+	return String(raw || "")
+		.replace(/[\x00-\x1F\x7F]/g, "")
+		.replace(/[^A-Za-z0-9_.\-:]/g, "")
+		.slice(0, maxLen);
+}
+
+function sanitizeShortTag(raw, fallback, maxLen = 12) {
+	const cleaned = String(raw || "")
+		.replace(/[\x00-\x1F\x7F]/g, "")
+		.replace(/[^A-Za-z0-9_]/g, "")
+		.toUpperCase()
+		.slice(0, maxLen);
+	return cleaned || fallback;
+}
+
+function clampNum(val, min, max, fallback = 0) {
+	if (typeof val !== "number" || !Number.isFinite(val)) return fallback;
+	return Math.max(min, Math.min(max, val));
+}
+
+function constantTimeHexEqual(hexA, hexB) {
+	if (typeof hexA !== "string" || typeof hexB !== "string") return false;
+	const cleanA = hexA.toLowerCase();
+	const cleanB = hexB.toLowerCase();
+	if (cleanA.length !== 64 || cleanB.length !== 64) return false;
+	const bufA = Buffer.from(cleanA, "hex");
+	const bufB = Buffer.from(cleanB, "hex");
+	if (bufA.length !== 32 || bufB.length !== 32) return false;
+	return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function formatDuration(ms) {
+	const totalSec = Math.max(0, Math.floor(ms / 1000));
+	const d = Math.floor(totalSec / 86400);
+	const h = Math.floor((totalSec % 86400) / 3600);
+	const m = Math.floor((totalSec % 3600) / 60);
+	const s = totalSec % 60;
+	const pad = (n) => String(n).padStart(2, "0");
+	if (d > 0) return `${d}d ${pad(h)}:${pad(m)}:${pad(s)}`;
+	return `${pad(h)}:${pad(m)}:${pad(s)}`;
+}
+
+function formatNumber(num) {
+	if (!Number.isFinite(num)) return "0";
+	if (num >= 1e9) return (num / 1e9).toFixed(2) + "G";
+	if (num >= 1e6) return (num / 1e6).toFixed(2) + "M";
+	if (num >= 1e3) return (num / 1e3).toFixed(2) + "K";
+	return Math.round(num).toString();
+}
+
+function formatRate(hps) {
+	if (!Number.isFinite(hps) || hps <= 0) return "0.0";
+	if (hps >= 1000) return (hps / 1000).toFixed(2) + "k";
+	return hps.toFixed(1);
+}
+
+function formatXmr(atomic) {
+	if (!Number.isFinite(atomic) || atomic <= 0) return "0.000000";
+	return (atomic / 1e12).toFixed(6);
+}
+
+function computeTargetDiff(targetHex) {
+	if (typeof targetHex !== "string") return 72000;
+	const clean = targetHex.replace(/[^0-9a-fA-F]/g, "");
+	try {
+		if (clean.length === 8) {
+			const val = Buffer.from(clean, "hex").readUInt32LE(0);
+			if (val > 0) return Math.max(1, Math.floor(0xffffffff / val));
+		} else if (clean.length === 16) {
+			const val = Buffer.from(clean, "hex").readBigUInt64LE(0);
+			if (val > 0n) return Number(0xffffffffffffffffn / val);
+		}
+	} catch (_) {}
+	return 72000;
+}
+
+function getSafeLanIps() {
+	const ips = [];
+	try {
+		const nets = os.networkInterfaces();
+		for (const name of Object.keys(nets)) {
+			for (const iface of nets[name] || []) {
+				if (iface.family === "IPv4" && !iface.internal) {
+					ips.push(iface.address);
+				}
+			}
+		}
+	} catch (_) {}
+	return ips.length > 0 ? ips : ["<HOST-IP>"];
+}
+
+function getSafeLoadAvg() {
+	try {
+		const loads = os.loadavg();
+		return `${loads[0].toFixed(2)} / ${loads[1].toFixed(2)}`;
+	} catch (_) {
+		return "N/A";
+	}
+}
+
+// ============================================================================
+// 3. STATE, DISCORD WEBHOOK ENGINE & HASHVAULT API v3
+// ============================================================================
+const startTimeMs = Date.now();
+let globalPaused = false;
+let currentPage = 0;
+let sortModeIndex = 0;
+const SORT_MODES = ["STATUS", "5M_HASH", "SLOT", "LOW_FPS"];
+
+let httpReqCountWindow = 0;
+let lastHttpRps = 0;
+let eventLoopLagMs = 0;
+let expectedTickAt = Date.now() + CONFIG.DashboardIntervalMs;
+let lastAnyDeviceOnlineAt = 0;
+
+const securityStats = {
+	activeSockets: 0,
+	sigFailures401: 0,
+	replayBlocked: 0,
+	preBodyDrops: 0,
+	badPayloads400: 0,
+	oversized413: 0,
+	sanityFlags: 0,
+	workerCapRejects: 0,
+	seenIps: new Map(),
+	replayCache: new Map(),
+};
+
+const discordState = {
+	enabled:
+		typeof CONFIG.DiscordWebhook === "string" &&
+		/^https:\/\/((ptb|canary)\.)?(discord|discordapp)\.com\/api\/webhooks\//i.test(CONFIG.DiscordWebhook),
+	queue: [],
+	dedupeMap: new Map(),
+	sending: false,
+	rateLimitedUntil: 0,
+	sentCount: 0,
+	failCount: 0,
+	lastError: "",
+};
+
+function colorToDiscordLevel(color) {
+	if (color === C.Red) return "ERR";
+	if (color === C.Yellow) return "WARN";
+	if (color === C.Green) return "GOOD";
+	return "INFO";
+}
+
+function queueDiscordEvent(level, tag, message) {
+	if (!discordState.enabled) return;
+	const cleanMsg = sanitizeText(message, 240);
+	const key = `${level}:${tag}:${cleanMsg}`;
+	const now = Date.now();
+
+	const prev = discordState.dedupeMap.get(key);
+	if (prev && now - prev.ts < 15000) {
+		prev.count += 1;
+		return;
+	}
+	let repeatNote = "";
+	if (prev && prev.count > 1) {
+		repeatNote = ` *(prev x${prev.count})*`;
+	}
+	discordState.dedupeMap.set(key, { ts: now, count: 1 });
+	if (discordState.dedupeMap.size > 300) {
+		const oldest = discordState.dedupeMap.keys().next().value;
+		if (oldest !== undefined) discordState.dedupeMap.delete(oldest);
+	}
+
+	if (discordState.queue.length >= 120) {
+		discordState.queue.shift();
+	}
+	const tsSec = Math.floor(now / 1000);
+	discordState.queue.push({
+		level,
+		tag,
+		message: cleanMsg + repeatNote,
+		tsSec,
+	});
+}
+
+function sendDiscordPayload(payloadObj) {
+	return new Promise((resolve) => {
+		if (!discordState.enabled) return resolve(false);
+		let parsed;
+		try {
+			parsed = new URL(CONFIG.DiscordWebhook);
+		} catch (_) {
+			discordState.enabled = false;
+			discordState.lastError = "Invalid webhook URL";
+			return resolve(false);
+		}
+
+		const body = JSON.stringify(payloadObj);
+		const req = https.request(
+			{
+				hostname: parsed.hostname,
+				port: parsed.port || 443,
+				path: parsed.pathname + parsed.search,
+				method: "POST",
+				family: 4,
+				timeout: 5000,
+				headers: {
+					"Content-Type": "application/json",
+					"Content-Length": Buffer.byteLength(body),
+					"User-Agent": "DSprojectBridge/3.1",
+				},
+			},
+			(res) => {
+				const chunks = [];
+				res.on("data", (c) => chunks.push(c));
+				res.on("end", () => {
+					const raw = Buffer.concat(chunks).toString("utf8");
+					if (res.statusCode >= 200 && res.statusCode < 300) {
+						discordState.sentCount += 1;
+						discordState.lastError = "";
+						resolve(true);
+						return;
+					}
+					if (res.statusCode === 429) {
+						let retryMs = 5000;
+						try {
+							const j = JSON.parse(raw);
+							if (typeof j.retry_after === "number") retryMs = Math.ceil(j.retry_after * 1000) + 250;
+						} catch (_) {
+							const hdr = Number(res.headers["retry-after"]);
+							if (Number.isFinite(hdr) && hdr > 0) retryMs = hdr * 1000 + 250;
+						}
+						discordState.rateLimitedUntil = Date.now() + retryMs;
+						discordState.lastError = `429 (${Math.round(retryMs / 1000)}s)`;
+						resolve(false);
+						return;
+					}
+					discordState.failCount += 1;
+					discordState.lastError = `HTTP ${res.statusCode}`;
+					resolve(false);
+				});
+			}
+		);
+
+		req.on("timeout", () => {
+			req.destroy(new Error("Webhook timeout"));
+		});
+		req.on("error", (err) => {
+			discordState.failCount += 1;
+			discordState.lastError = sanitizeText(err.message, 40);
+			resolve(false);
+		});
+		req.write(body);
+		req.end();
+	});
+}
+
+async function flushDiscordQueue() {
+	if (!discordState.enabled || discordState.sending) return;
+	const now = Date.now();
+	if (now < discordState.rateLimitedUntil || discordState.queue.length === 0) return;
+
+	discordState.sending = true;
+	try {
+		const batch = discordState.queue.splice(0, 10);
+		let sevRank = 0;
+		const lines = [];
+		for (const item of batch) {
+			const icon = item.level === "ERR" ? "🔴" : item.level === "WARN" ? "🟡" : item.level === "GOOD" ? "🟢" : "🔵";
+			if (item.level === "ERR") sevRank = Math.max(sevRank, 3);
+			else if (item.level === "WARN") sevRank = Math.max(sevRank, 2);
+			else if (item.level === "GOOD") sevRank = Math.max(sevRank, 1);
+			lines.push(`${icon} <t:${item.tsSec}:T> **[${item.tag}]** ${item.message}`);
+		}
+		const colorMap = [0x3498db, 0x57f287, 0xfee75c, 0xed4245];
+		const desc = lines.join("\n").slice(0, 3900);
+		await sendDiscordPayload({
+			username: "DSproject Bridge",
+			embeds: [
+				{
+					title: `Bridge Events (${batch.length})`,
+					description: desc,
+					color: colorMap[sevRank],
+					timestamp: new Date().toISOString(),
+				},
+			],
+		});
+	} finally {
+		discordState.sending = false;
+	}
+}
+
+const hvApi = {
+	status: CONFIG.HashVaultApiEnabled ? "INIT" : "OFF",
+	lastFetchAt: 0,
+	lastOkAt: 0,
+	error: "",
+	hashRate: 0,
+	avg1h: 0,
+	avg24h: 0,
+	validShares: 0,
+	invalidShares: 0,
+	staleShares: 0,
+	roundHashes: 0,
+	effort: 0,
+	lastShareTs: 0,
+	workersOnline: 0,
+	confirmedAtomic: 0,
+	unconfirmedAtomic: 0,
+	totalPaidAtomic: 0,
+	thresholdAtomic: 0,
+	banned: null,
+};
+
+function fetchHashVaultApi() {
+	if (!CONFIG.HashVaultApiEnabled) return;
+	let parsed;
+	try {
+		parsed = new URL(CONFIG.HashVaultApiUrl);
+	} catch (_) {
+		hvApi.status = "ERR";
+		hvApi.error = "Invalid API URL";
+		return;
+	}
+
+	hvApi.lastFetchAt = Date.now();
+	const req = https.request(
+		{
+			hostname: parsed.hostname,
+			port: 443,
+			path: parsed.pathname + parsed.search,
+			method: "GET",
+			family: 4,
+			timeout: 6000,
+			headers: {
+				Accept: "application/json",
+				"User-Agent": "DSprojectBridge/3.1",
+			},
+		},
+		(res) => {
+			const chunks = [];
+			let totalLen = 0;
+			res.on("data", (c) => {
+				totalLen += c.length;
+				if (totalLen <= 524288) chunks.push(c);
+			});
+			res.on("end", () => {
+				if (res.statusCode !== 200) {
+					hvApi.status = "ERR";
+					hvApi.error = `HTTP ${res.statusCode}`;
+					return;
+				}
+				try {
+					const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+					const col = data.collective || {};
+					const rev = data.revenue || {};
+					const unconf = rev.unconfirmedBalance && rev.unconfirmedBalance.collective ? rev.unconfirmedBalance.collective.total : 0;
+
+					hvApi.status = "OK";
+					hvApi.lastOkAt = Date.now();
+					hvApi.error = "";
+					hvApi.hashRate = Number(col.hashRate || 0);
+					hvApi.avg1h = Number(col.avg1hashRate || 0);
+					hvApi.avg24h = Number(col.avg24hashRate || 0);
+					hvApi.validShares = Number(col.validShares || 0);
+					hvApi.invalidShares = Number(col.invalidShares || 0);
+					hvApi.staleShares = Number(col.staleShares || 0);
+					hvApi.roundHashes = Number(col.roundHashes || 0);
+					hvApi.effort = Number(col.currentEffort || 0);
+					hvApi.lastShareTs = Number(col.lastShare || 0);
+					hvApi.workersOnline = Array.isArray(data.collectiveWorkers) ? data.collectiveWorkers.length : 0;
+					hvApi.confirmedAtomic = Number(rev.confirmedBalance || 0);
+					hvApi.unconfirmedAtomic = Number(unconf || 0);
+					hvApi.totalPaidAtomic = Number(rev.totalPaid || 0);
+					hvApi.thresholdAtomic = Number(rev.payoutThreshold || 0);
+					hvApi.banned = data.banned || null;
+
+					if (hvApi.banned) {
+						pushEvent("HVAPI", `Wallet ban flag: ${sanitizeText(JSON.stringify(hvApi.banned), 40)}`, C.Red);
+					}
+				} catch (_) {
+					hvApi.status = "ERR";
+					hvApi.error = "Bad JSON";
+				}
+			});
+		}
+	);
+	req.on("timeout", () => {
+		req.destroy(new Error("API timeout"));
+	});
+	req.on("error", (err) => {
+		hvApi.status = "ERR";
+		hvApi.error = sanitizeText(err.message, 32);
+	});
+	req.end();
+}
+
+const events = [];
+function pushEvent(tag, message, color = C.White, skipDiscord = false) {
+	const cleanMsg = sanitizeText(message, 140);
+	const now = new Date();
+	const ts = [
+		String(now.getHours()).padStart(2, "0"),
+		String(now.getMinutes()).padStart(2, "0"),
+		String(now.getSeconds()).padStart(2, "0"),
+	].join(":");
+	events.unshift({ ts, tag, message: cleanMsg, color });
+	if (events.length > 16) {
+		events.length = 16;
+	}
+	if (!skipDiscord) {
+		queueDiscordEvent(colorToDiscordLevel(color), tag, cleanMsg);
+	}
+}
+
+const fleetHistory5m = [];
+let peakNowHps = 0;
+let peak5mHps = 0;
+let totalFleetHashes = 0;
+let totalFleetHits = 0;
+
+const workers = new Map();
+let nextSlotNumber = 1;
+
+function formatSlot(slotNum) {
+	return "W" + String(slotNum).padStart(2, "0");
+}
+
+function getClientIp(req) {
+	const rawRemote = String(req.socket.remoteAddress || "unknown").replace(/^::ffff:/, "");
+	return sanitizeId(rawRemote, 45) || "unknown";
+}
+
+function computeAvg(arr) {
+	if (!arr || arr.length === 0) return 0;
+	let sum = 0;
+	for (let i = 0; i < arr.length; i++) sum += arr[i];
+	return sum / arr.length;
+}
+
+function getWorkerStatus(worker, nowMs) {
+	const ageMs = nowMs - worker.lastSeenMs;
+	if (ageMs > CONFIG.WorkerOfflineAfterMs) return "OFFLINE";
+	if (globalPaused) return "G_PAUSE";
+	if (worker.reportedState === "FPS_PAUSED" || worker.reportedState === "PAUSED") return "PAUSED";
+	if (worker.reportedState === "WAIT_JOB") return "WAIT_JOB";
+	if (worker.reportedState === "THROTTLED") return "THROT";
+	return "WORKING";
+}
+
+function countOnlineWorkers(nowMs = Date.now()) {
+	let count = 0;
+	for (const w of workers.values()) {
+		if (nowMs - w.lastSeenMs <= CONFIG.WorkerOfflineAfterMs) count += 1;
+	}
+	return count;
+}
+
+// ============================================================================
+// 4. POOL STATE MACHINE & HASHVAULT TLS STRATUM CLIENT (DEVICE-FIRST)
+// ============================================================================
+const pool = {
+	state: CONFIG.ConnectOnDeviceOnly ? "STANDBY" : "CONNECTING",
+	connected: false,
+	connecting: false,
+	loggedIn: false,
+	tlsVerified: false,
+	tlsProtocol: "",
+	sessionId: null,
+	socket: null,
+	buffer: "",
+	endpointIndex: 0,
+	activeEndpointLabel: CONFIG.PoolEndpoints[0].label,
+	rpcId: 100,
+	loginRpcId: 1,
+	keepaliveRpcId: null,
+	keepaliveSentAt: 0,
+	lastKeepaliveOkAt: 0,
+	pingMs: null,
+	reconnectAttempts: 0,
+	reconnectTimer: null,
+	keepaliveTimer: null,
+
+	jobVersion: 0,
+	nextLeaseId: 1,
+	currentJob: null,
+	recentJobs: new Map(),
+	nonceCursor: 0,
+	hadJob: false,
+	lastJobId: null,
+	lastJobHeight: 0,
+	lastJobAt: 0,
+	hashesOnCurrentJob: 0,
+	lastError: "",
+
+	accepted: 0,
+	rejected: 0,
+	stale: 0,
+	lastShareAt: 0,
+	pendingSubmits: new Map(),
+};
+
+function allocateNonceLease(jobVersion) {
+	if (!pool.currentJob || pool.currentJob.version !== jobVersion) {
+		return { start: 0, end: CONFIG.NonceLeaseSize - 1 };
+	}
+	const start = pool.nonceCursor;
+	let end = start + CONFIG.NonceLeaseSize - 1;
+	if (end >= 0xffffffff) {
+		end = 0xffffffff;
+		pool.nonceCursor = 0;
+		pushEvent("JOB", `Nonce cursor wrapped on #${pool.currentJob.jobId.slice(0, 8)}`, C.Dim, true);
+	} else {
+		pool.nonceCursor = end + 1;
+	}
+	return { start, end };
+}
+
+function buildWorkerJobPayload(worker) {
+	if (!pool.currentJob || !pool.loggedIn) {
+		worker.hasActiveLease = false;
+		return null;
+	}
+	const lease = allocateNonceLease(pool.currentJob.version);
+	const leaseId = pool.nextLeaseId++;
+	const isNewJobForWorker = worker.assignedJobId !== pool.currentJob.jobId;
+
+	worker.lastJobVersion = pool.currentJob.version;
+	worker.assignedJobId = pool.currentJob.jobId;
+	worker.assignedAt = Date.now();
+	worker.leaseId = leaseId;
+	worker.hasActiveLease = true;
+	if (isNewJobForWorker) {
+		worker.hashesOnJob = 0;
+		pushEvent("ASSIGN", `${worker.slotLabel} <- Job #${pool.currentJob.jobId.slice(0, 8)} [${lease.start}..${lease.end}]`, C.Cyan);
+	}
+
+	return {
+		version: pool.currentJob.version,
+		leaseId,
+		jobId: pool.currentJob.jobId,
+		blob: pool.currentJob.blob,
+		target: pool.currentJob.target,
+		diff: pool.currentJob.diff,
+		seedHash: pool.currentJob.seedHash,
+		height: pool.currentJob.height,
+		algo: pool.currentJob.algo,
+		nonceStart: lease.start,
+		nonceEnd: lease.end,
+	};
+}
+
+function sendStratum(obj) {
+	if (!pool.socket || pool.socket.destroyed || !pool.connected) return false;
+	try {
+		pool.socket.write(JSON.stringify(obj) + "\n");
+		return true;
+	} catch (err) {
+		pool.lastError = sanitizeText(err.message, 60);
+		pushEvent("POOL", `Write error: ${pool.lastError}`, C.Red);
+		return false;
+	}
+}
+
+function handleNewPoolJob(jobParams) {
+	if (!jobParams || !jobParams.job_id || !jobParams.blob) return;
+	const jobId = sanitizeText(String(jobParams.job_id), 64);
+	const diff = computeTargetDiff(String(jobParams.target || ""));
+
+	pool.jobVersion += 1;
+	pool.nonceCursor = 0;
+	pool.state = "ACTIVE";
+	pool.hadJob = true;
+	pool.lastJobId = jobId;
+	pool.lastJobHeight = Number(jobParams.height || 0);
+	pool.lastJobAt = Date.now();
+	pool.hashesOnCurrentJob = 0;
+	pool.lastError = "";
+
+	pool.currentJob = {
+		version: pool.jobVersion,
+		jobId,
+		blob: String(jobParams.blob),
+		target: String(jobParams.target || ""),
+		diff,
+		seedHash: String(jobParams.seed_hash || ""),
+		height: pool.lastJobHeight,
+		algo: sanitizeText(String(jobParams.algo || "rx/0"), 16) || "rx/0",
+		receivedAt: Date.now(),
+	};
+
+	pool.recentJobs.set(jobId, Date.now());
+	if (pool.recentJobs.size > 4) {
+		const oldest = pool.recentJobs.keys().next().value;
+		if (oldest !== undefined) pool.recentJobs.delete(oldest);
+	}
+
+	pushEvent(
+		"JOB",
+		`New #${jobId.slice(0, 8)} (h:${pool.lastJobHeight || "?"} diff:${diff} ${pool.currentJob.algo})`,
+		C.Cyan
+	);
+}
+
+function handleStratumMessage(msg) {
+	if (!msg || typeof msg !== "object") return;
+
+	if (msg.method === "job" && msg.params) {
+		handleNewPoolJob(msg.params);
+		return;
+	}
+
+	if (msg.id === pool.loginRpcId) {
+		if (msg.error) {
+			const errMsg = sanitizeText(msg.error.message || "login rejected", 64);
+			pool.lastError = `Login: ${errMsg}`;
+			pushEvent("POOL", `Login error (${pool.activeEndpointLabel}): ${errMsg}`, C.Red);
+			try {
+				if (pool.socket) pool.socket.destroy();
+			} catch (_) {}
+			return;
+		}
+		if (msg.result && typeof msg.result.id === "string" && msg.result.id.length > 0) {
+			pool.loggedIn = true;
+			pool.sessionId = msg.result.id;
+			pool.pingMs = Date.now() - pool.keepaliveSentAt;
+			pool.lastKeepaliveOkAt = Date.now();
+			pool.state = msg.result.job ? "ACTIVE" : "WAIT_JOB";
+			pool.lastError = "";
+			if (pool.socket && !pool.socket.destroyed) {
+				pool.socket.setTimeout(CONFIG.KeepaliveIntervalMs * 2.5);
+			}
+			pushEvent("POOL", `Logged in ${pool.activeEndpointLabel} (${pool.pingMs}ms)`, C.Green);
+			if (msg.result.job) handleNewPoolJob(msg.result.job);
+		} else {
+			pool.lastError = "Login missing session id";
+			pushEvent("POOL", `Login error (${pool.activeEndpointLabel}): missing session id`, C.Red);
+			try {
+				if (pool.socket) pool.socket.destroy();
+			} catch (_) {}
+		}
+		return;
+	}
+
+	if (pool.keepaliveRpcId && msg.id === pool.keepaliveRpcId) {
+		pool.keepaliveRpcId = null;
+		if (msg.error) {
+			const errMsg = sanitizeText(msg.error.message || "Keepalive rejected", 48);
+			pool.lastError = `Keepalive: ${errMsg}`;
+			pushEvent("POOL", `Keepalive error (${pool.activeEndpointLabel}): ${errMsg}`, C.Red);
+			try {
+				if (pool.socket) pool.socket.destroy();
+			} catch (_) {}
+			return;
+		}
+		pool.pingMs = Date.now() - pool.keepaliveSentAt;
+		pool.lastKeepaliveOkAt = Date.now();
+		return;
+	}
+
+	if (pool.pendingSubmits.has(msg.id)) {
+		const sub = pool.pendingSubmits.get(msg.id);
+		pool.pendingSubmits.delete(msg.id);
+		pool.pingMs = Date.now() - sub.sentAt;
+		const worker = workers.get(sub.deviceId);
+
+		if (msg.error) {
+			const errText = sanitizeText(msg.error.message || "Rejected", 48);
+			if (errText.toLowerCase().includes("stale") || errText.toLowerCase().includes("expired")) {
+				pool.stale += 1;
+				pushEvent("SHARE", `Stale from ${worker ? worker.slotLabel : "worker"}`, C.Yellow);
+			} else {
+				pool.rejected += 1;
+				if (worker) worker.sharesRejected += 1;
+				pushEvent("SHARE", `Rejected (${worker ? worker.slotLabel : "?"}): ${errText}`, C.Red);
+			}
+		} else {
+			pool.accepted += 1;
+			pool.lastShareAt = Date.now();
+			if (worker) worker.sharesAccepted += 1;
+			pushEvent("SHARE", `ACCEPTED from ${worker ? worker.slotLabel : "worker"} (${pool.pingMs}ms)`, C.Green);
+		}
+	}
+}
+
+function submitPoolShare(worker, share) {
+	if (!pool.loggedIn || !pool.sessionId) {
+		return { submitted: false, reason: "Pool not logged in" };
+	}
+	if (!share || typeof share.jobId !== "string" || typeof share.nonce !== "string" || typeof share.result !== "string") {
+		return { submitted: false, reason: "Invalid share format" };
+	}
+	const cleanNonce = share.nonce.trim();
+	const cleanResult = share.result.trim();
+	if (!/^[0-9a-fA-F]{8,16}$/.test(cleanNonce) || !/^[0-9a-fA-F]{64,128}$/.test(cleanResult)) {
+		return { submitted: false, reason: "Malformed share hex" };
+	}
+	if (!pool.recentJobs.has(share.jobId) && (!pool.currentJob || share.jobId !== pool.currentJob.jobId)) {
+		pool.stale += 1;
+		return { submitted: false, reason: "Stale jobId" };
+	}
+
+	const id = ++pool.rpcId;
+	const ok = sendStratum({
+		id,
+		jsonrpc: "2.0",
+		method: "submit",
+		params: {
+			id: pool.sessionId,
+			job_id: share.jobId.slice(0, 64),
+			nonce: cleanNonce,
+			result: cleanResult,
+		},
+	});
+
+	if (ok) {
+		pool.pendingSubmits.set(id, {
+			deviceId: worker.deviceId,
+			jobId: share.jobId,
+			sentAt: Date.now(),
+		});
+		worker.sharesSubmitted += 1;
+	}
+	return { submitted: ok, reason: ok ? "Sent to HashVault" : "Socket write failed" };
+}
+
+function disconnectPoolToStandby(reason = "All devices offline; pool entering STANDBY") {
+	if (pool.reconnectTimer) {
+		clearTimeout(pool.reconnectTimer);
+		pool.reconnectTimer = null;
+	}
+	if (pool.keepaliveTimer) {
+		clearInterval(pool.keepaliveTimer);
+		pool.keepaliveTimer = null;
+	}
+	const hadSocket = Boolean(pool.socket);
+	if (pool.socket) {
+		try {
+			pool.socket._manualClose = true;
+			pool.socket.destroy();
+		} catch (_) {}
+		pool.socket = null;
+	}
+	pool.connected = false;
+	pool.connecting = false;
+	pool.loggedIn = false;
+	pool.tlsVerified = false;
+	pool.tlsProtocol = "";
+	pool.sessionId = null;
+	pool.currentJob = null;
+	pool.keepaliveRpcId = null;
+	pool.pendingSubmits.clear();
+	pool.reconnectAttempts = 0;
+	pool.state = "STANDBY";
+	for (const w of workers.values()) {
+		w.hasActiveLease = false;
+	}
+	if (hadSocket) {
+		pushEvent("POOL", reason, C.Cyan);
+	}
+}
+
+function schedulePoolReconnect() {
+	if (pool.reconnectTimer) return;
+	if (CONFIG.ConnectOnDeviceOnly && countOnlineWorkers() === 0) {
+		pool.state = "STANDBY";
+		return;
+	}
+	pool.state = "BACKOFF";
+	pool.reconnectAttempts += 1;
+	pool.endpointIndex = (pool.endpointIndex + 1) % CONFIG.PoolEndpoints.length;
+	const delay = Math.min(
+		CONFIG.ReconnectBaseMs * Math.pow(1.5, Math.min(pool.reconnectAttempts - 1, 5)),
+		CONFIG.ReconnectMaxMs
+	);
+	const nextEp = CONFIG.PoolEndpoints[pool.endpointIndex];
+	pushEvent("POOL", `Retry ${nextEp.label} in ${Math.round(delay / 1000)}s...`, C.Yellow);
+	pool.reconnectTimer = setTimeout(() => {
+		pool.reconnectTimer = null;
+		connectPool();
+	}, delay);
+}
+
+function ensurePoolConnected(triggerReason) {
+	if (pool.connected || pool.connecting || pool.loggedIn) return;
+	if (pool.reconnectTimer) {
+		clearTimeout(pool.reconnectTimer);
+		pool.reconnectTimer = null;
+	}
+	if (triggerReason) {
+		pushEvent("POOL", triggerReason, C.Cyan);
+	}
+	connectPool();
+}
+
+function connectPool() {
+	if (pool.connecting) return;
+	if (CONFIG.ConnectOnDeviceOnly && countOnlineWorkers() === 0) {
+		pool.state = "STANDBY";
+		return;
+	}
+
+	if (pool.socket) {
+		try {
+			pool.socket._manualClose = true;
+			pool.socket.destroy();
+		} catch (_) {}
+		pool.socket = null;
+	}
+	if (pool.keepaliveTimer) {
+		clearInterval(pool.keepaliveTimer);
+		pool.keepaliveTimer = null;
+	}
+
+	const ep = CONFIG.PoolEndpoints[pool.endpointIndex] || CONFIG.PoolEndpoints[0];
+	pool.activeEndpointLabel = ep.label;
+	pool.connecting = true;
+	pool.connected = false;
+	pool.loggedIn = false;
+	pool.tlsVerified = false;
+	pool.tlsProtocol = "";
+	pool.sessionId = null;
+	pool.keepaliveRpcId = null;
+	pool.pendingSubmits.clear();
+	pool.buffer = "";
+	pool.state = "CONNECTING";
+
+	pushEvent("POOL", `Connecting ${ep.tls ? "TLS" : "TCP"} ${ep.host}:${ep.port}...`, C.Cyan);
+
+	const onConnected = () => {
+		if (ep.tls && sock && CONFIG.PoolTlsFingerprint) {
+			try {
+				const peerCert = sock.getPeerCertificate();
+				const fp = peerCert && peerCert.fingerprint256
+					? peerCert.fingerprint256.replace(/:/g, "").toLowerCase()
+					: "";
+				if (!fp || fp !== CONFIG.PoolTlsFingerprint) {
+					pool.lastError = "TLS fingerprint mismatch";
+					pushEvent("SEC", `${ep.label} TLS pin mismatch!`, C.Red);
+					sock.destroy();
+					return;
+				}
+			} catch (_) {}
+		}
+
+		pool.connecting = false;
+		pool.connected = true;
+		pool.state = "AUTH";
+		pool.reconnectAttempts = 0;
+		pool.keepaliveSentAt = Date.now();
+		if (ep.tls && sock) {
+			pool.tlsVerified = Boolean(sock.authorized);
+			pool.tlsProtocol = typeof sock.getProtocol === "function" ? sock.getProtocol() || "TLS" : "TLS";
+		}
+		sock.setTimeout(CONFIG.PoolConnectTimeoutMs);
+
+		sendStratum({
+			id: pool.loginRpcId,
+			jsonrpc: "2.0",
+			method: "login",
+			params: {
+				login: CONFIG.PoolUser,
+				pass: CONFIG.PoolPass,
+				agent: "DSprojectBridge/3.1",
+			},
+		});
+	};
+
+	const sock = ep.tls
+		? tls.connect(
+				{
+					host: ep.host,
+					port: ep.port,
+					servername: ep.host,
+					family: 4,
+					rejectUnauthorized: true,
+				},
+				onConnected
+		  )
+		: net.connect({ host: ep.host, port: ep.port, family: 4 }, onConnected);
+
+	pool.socket = sock;
+	sock.setTimeout(CONFIG.PoolConnectTimeoutMs);
+
+	sock.on("timeout", () => {
+		if (sock._manualClose) return;
+		const stage = pool.loggedIn ? "Stratum idle timeout" : `${pool.state} timeout`;
+		pool.lastError = stage;
+		pushEvent("POOL", `${ep.label}: ${stage}`, C.Red);
+		sock.destroy();
+	});
+
+	sock.on("data", (chunk) => {
+		pool.buffer += chunk.toString("utf8");
+		let nlIdx;
+		while ((nlIdx = pool.buffer.indexOf("\n")) !== -1) {
+			const line = pool.buffer.slice(0, nlIdx).trim();
+			pool.buffer = pool.buffer.slice(nlIdx + 1);
+			if (!line) continue;
+			try {
+				handleStratumMessage(JSON.parse(line));
+			} catch (_) {}
+		}
+	});
+
+	sock.on("error", (err) => {
+		if (sock._manualClose) return;
+		pool.lastError = sanitizeText(err.code || err.message, 56);
+		pushEvent("POOL", `${ep.label} error: ${pool.lastError}`, C.Red);
+	});
+
+	sock.on("close", () => {
+		if (sock._manualClose) return;
+		const wasActive = pool.connected || pool.connecting;
+		pool.connecting = false;
+		pool.connected = false;
+		pool.loggedIn = false;
+		pool.tlsVerified = false;
+		pool.currentJob = null;
+		pool.keepaliveRpcId = null;
+		pool.pendingSubmits.clear();
+		for (const w of workers.values()) {
+			w.hasActiveLease = false;
+		}
+		if (pool.keepaliveTimer) {
+			clearInterval(pool.keepaliveTimer);
+			pool.keepaliveTimer = null;
+		}
+		if (wasActive && !pool.lastError) {
+			pool.lastError = "Connection closed";
+		}
+		if (wasActive) {
+			pushEvent("POOL", `${ep.label} closed (${pool.lastError || "EOF"})`, C.Yellow);
+		}
+		schedulePoolReconnect();
+	});
+
+	pool.keepaliveTimer = setInterval(() => {
+		if (!pool.loggedIn || !pool.sessionId) return;
+		pool.keepaliveRpcId = ++pool.rpcId;
+		pool.keepaliveSentAt = Date.now();
+		sendStratum({
+			id: pool.keepaliveRpcId,
+			jsonrpc: "2.0",
+			method: "keepalived",
+			params: { id: pool.sessionId },
+		});
+	}, CONFIG.KeepaliveIntervalMs);
+}
+
+// ============================================================================
+// 5. WORKER REGISTRY & MULTI-DEVICE HANDOFF
+// ============================================================================
+function getOrRegisterWorker(deviceIdRaw, deviceTypeRaw, clientIp) {
+	const cleanId = sanitizeId(deviceIdRaw, 48);
+	if (!cleanId) {
+		return { worker: null, error: "Invalid deviceId" };
+	}
+
+	let worker = workers.get(cleanId);
+	const now = Date.now();
+	lastAnyDeviceOnlineAt = now;
+	const cleanType = sanitizeShortTag(deviceTypeRaw, "UNK", 4);
+
+	if (!worker) {
+		if (workers.size >= CONFIG.MaxWorkers) {
+			securityStats.workerCapRejects += 1;
+			pushEvent("SEC", `MaxWorkers (${CONFIG.MaxWorkers}) reached; rejected ${cleanId}`, C.Red);
+			return { worker: null, error: "Max workers limit reached" };
+		}
+
+		const slotNum = nextSlotNumber++;
+		worker = {
+			deviceId: cleanId,
+			slotNum,
+			slotLabel: formatSlot(slotNum),
+			type: cleanType,
+			ip: clientIp,
+			fps: 0,
+			budgetPct: 0,
+			reportedState: "JOINED",
+			nowHps: 0,
+			totalHashes: 0,
+			totalHits: 0,
+			hashesOnJob: 0,
+			sharesSubmitted: 0,
+			sharesAccepted: 0,
+			sharesRejected: 0,
+			history5m: [],
+			avg5mHps: 0,
+			lastJobVersion: 0,
+			assignedJobId: null,
+			assignedAt: 0,
+			leaseId: 0,
+			hasActiveLease: false,
+			lastPostMs: now,
+			lastSeenMs: now,
+			firstSeenMs: now,
+			wasOffline: false,
+		};
+		workers.set(cleanId, worker);
+		pushEvent("JOIN", `${worker.slotLabel} [${worker.type}] joined (${clientIp}) | Tot:${workers.size}`, C.Green);
+	} else {
+		if (cleanType !== "UNK" && worker.type === "UNK") {
+			worker.type = cleanType;
+		}
+		if (clientIp && worker.ip !== clientIp) {
+			pushEvent("NET", `${worker.slotLabel} switched IP -> ${clientIp}`, C.Cyan);
+			worker.ip = clientIp;
+		}
+		if (worker.wasOffline) {
+			worker.wasOffline = false;
+			pushEvent("BACK", `${worker.slotLabel} reconnected after offline window`, C.Cyan);
+		}
+		worker.lastSeenMs = now;
+	}
+
+	if (CONFIG.ConnectOnDeviceOnly && (pool.state === "STANDBY" || pool.state === "BACKOFF")) {
+		ensurePoolConnected(`Device ${worker.slotLabel} connected; waking pool...`);
+	}
+
+	return { worker, error: null };
+}
+
+// ============================================================================
+// 6. HTTP SECURITY & ROUTING (NO IP RATE LIMIT, CLEAN 401 FLUSH)
+// ============================================================================
+function sendJson(res, statusCode, data, closeConn = false) {
+	const body = JSON.stringify(data);
+	const headers = {
+		"Content-Type": "application/json",
+		"Content-Length": Buffer.byteLength(body),
+		"Cache-Control": "no-store",
+		"X-Content-Type-Options": "nosniff",
+	};
+	if (closeConn) {
+		headers["Connection"] = "close";
+	}
+	res.writeHead(statusCode, headers);
+	res.end(body);
+}
+
+function preValidateAuthHeaders(req, clientIp) {
+	const tsRaw = req.headers["x-bridge-ts"];
+	const nonceRaw = req.headers["x-bridge-nonce"];
+	const sigRaw = req.headers["x-bridge-sig"];
+
+	if (typeof tsRaw !== "string" || typeof nonceRaw !== "string" || typeof sigRaw !== "string") {
+		securityStats.preBodyDrops += 1;
+		securityStats.sigFailures401 += 1;
+		pushEvent("SEC", `401 Missing HMAC headers from ${clientIp}`, C.Red);
+		return { ok: false };
+	}
+
+	if (!/^[0-9]{9,13}$/.test(tsRaw) || !/^[A-Za-z0-9_-]{8,48}$/.test(nonceRaw) || !/^[0-9a-fA-F]{64}$/.test(sigRaw)) {
+		securityStats.preBodyDrops += 1;
+		securityStats.sigFailures401 += 1;
+		pushEvent("SEC", `401 Malformed auth headers from ${clientIp}`, C.Red);
+		return { ok: false };
+	}
+
+	const reqTsSec = Number(tsRaw);
+	const nowSec = Math.floor(Date.now() / 1000);
+	if (Math.abs(nowSec - reqTsSec) > CONFIG.MaxSkewSec) {
+		securityStats.preBodyDrops += 1;
+		securityStats.replayBlocked += 1;
+		pushEvent("SEC", `Clock skew/expired ts (${reqTsSec - nowSec}s) from ${clientIp}`, C.Yellow);
+		return { ok: false };
+	}
+
+	if (securityStats.replayCache.has(nonceRaw)) {
+		securityStats.preBodyDrops += 1;
+		securityStats.replayBlocked += 1;
+		pushEvent("SEC", `Blocked replay nonce from ${clientIp}`, C.Red);
+		return { ok: false };
+	}
+
+	return {
+		ok: true,
+		tsStr: tsRaw,
+		nonce: nonceRaw,
+		sigHex: sigRaw.toLowerCase(),
+	};
+}
+
+function verifyHmacAndCommitNonce(method, pathname, authMeta, rawBody, clientIp) {
+	const payloadToSign = `${method}\n${pathname}\n${authMeta.tsStr}\n${authMeta.nonce}\n${rawBody}`;
+	const expectedHex = crypto.createHmac("sha256", CONFIG.AuthKey).update(payloadToSign, "utf8").digest("hex");
+
+	if (!constantTimeHexEqual(authMeta.sigHex, expectedHex)) {
+		securityStats.sigFailures401 += 1;
+		pushEvent("SEC", `401 Bad HMAC signature from ${clientIp}`, C.Red);
+		return false;
+	}
+
+	if (securityStats.replayCache.size >= CONFIG.MaxReplayEntries) {
+		const oldestKey = securityStats.replayCache.keys().next().value;
+		if (oldestKey !== undefined) {
+			securityStats.replayCache.delete(oldestKey);
+		}
+	}
+	securityStats.replayCache.set(authMeta.nonce, Date.now() + CONFIG.MaxSkewSec * 1000);
+	return true;
+}
+
+function readRawBody(req, maxBytes = CONFIG.MaxBodyBytes) {
+	return new Promise((resolve, reject) => {
+		let size = 0;
+		const chunks = [];
+		req.on("data", (chunk) => {
+			size += chunk.length;
+			if (size > maxBytes) {
+				const err = new Error("Payload too large");
+				err.statusCode = 413;
+				reject(err);
+				req.destroy();
+				return;
+			}
+			chunks.push(chunk);
+		});
+		req.on("end", () => {
+			resolve(Buffer.concat(chunks).toString("utf8"));
+		});
+		req.on("error", reject);
+	});
+}
+
+const VALID_ROUTES = new Set(["/time", "/ping", "/health", "/job", "/submit", "/heartbeat", "/stats"]);
+
+const server = http.createServer(async (req, res) => {
+	httpReqCountWindow += 1;
+	const clientIp = getClientIp(req);
+	securityStats.seenIps.set(clientIp, Date.now());
+
+	let parsedUrl;
+	try {
+		parsedUrl = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+	} catch (_) {
+		securityStats.badPayloads400 += 1;
+		sendJson(res, 400, { ok: false, error: "Bad request" }, true);
+		return;
+	}
+
+	const pathname = parsedUrl.pathname;
+
+	if (!VALID_ROUTES.has(pathname)) {
+		securityStats.preBodyDrops += 1;
+		sendJson(res, 404, { ok: false, error: "Not found" }, true);
+		return;
+	}
+
+	if (req.method === "GET" && pathname === "/time") {
+		sendJson(res, 200, {
+			ok: true,
+			serverTime: Math.floor(Date.now() / 1000),
+		});
+		return;
+	}
+
+	const authMeta = preValidateAuthHeaders(req, clientIp);
+	if (!authMeta.ok) {
+		sendJson(res, 401, { ok: false, error: "Unauthorized" }, true);
+		return;
+	}
+
+	let rawBody = "";
+	if (req.method === "POST") {
+		try {
+			rawBody = await readRawBody(req);
+		} catch (err) {
+			if (err.statusCode === 413) {
+				securityStats.oversized413 += 1;
+				pushEvent("SEC", `413 Oversized POST from ${clientIp}`, C.Red);
+				sendJson(res, 413, { ok: false, error: "Payload too large" }, true);
+			} else {
+				securityStats.badPayloads400 += 1;
+				sendJson(res, 400, { ok: false, error: "Read error" }, true);
+			}
+			return;
+		}
+	} else if (req.method !== "GET") {
+		sendJson(res, 405, { ok: false, error: "Method not allowed" }, true);
+		return;
+	}
+
+	if (!verifyHmacAndCommitNonce(req.method, pathname, authMeta, rawBody, clientIp)) {
+		sendJson(res, 401, { ok: false, error: "Unauthorized" }, true);
+		return;
+	}
+
+	if (req.method === "GET" && (pathname === "/ping" || pathname === "/health")) {
+		sendJson(res, 200, {
+			ok: true,
+			poolOnline: pool.loggedIn,
+			poolStatus: pool.state,
+			hadJob: pool.hadJob,
+			globalPaused,
+			jobVersion: pool.jobVersion,
+			workersTotal: workers.size,
+			serverTime: Math.floor(Date.now() / 1000),
+		});
+		return;
+	}
+
+	if (req.method === "GET" && pathname === "/job") {
+		const rawId = parsedUrl.searchParams.get("id") || req.headers["x-worker-id"] || clientIp;
+		const rawType = parsedUrl.searchParams.get("type") || "UNK";
+		const { worker, error } = getOrRegisterWorker(rawId, rawType, clientIp);
+		if (!worker) {
+			securityStats.badPayloads400 += 1;
+			sendJson(res, 400, { ok: false, error });
+			return;
+		}
+
+		const jobPayload = globalPaused ? null : buildWorkerJobPayload(worker);
+		if (!jobPayload) worker.hasActiveLease = false;
+
+		sendJson(res, 200, {
+			ok: true,
+			slot: worker.slotLabel,
+			poolOnline: pool.loggedIn,
+			poolStatus: pool.state,
+			poolError: pool.lastError || null,
+			hadJob: pool.hadJob,
+			globalPaused,
+			jobVersion: pool.jobVersion,
+			job: jobPayload,
+			retryAfterMs: !globalPaused && !jobPayload ? 1500 : 0,
+			serverTime: Math.floor(Date.now() / 1000),
+		});
+		return;
+	}
+
+	if (req.method === "POST" && (pathname === "/submit" || pathname === "/heartbeat")) {
+		let body = {};
+		if (rawBody.trim() !== "") {
+			try {
+				body = JSON.parse(rawBody);
+				if (!body || typeof body !== "object" || Array.isArray(body)) {
+					throw new Error("Body must be JSON object");
+				}
+			} catch (_) {
+				securityStats.badPayloads400 += 1;
+				pushEvent("SEC", `400 Bad JSON from ${clientIp}`, C.Yellow);
+				sendJson(res, 400, { ok: false, error: "Invalid JSON" });
+				return;
+			}
+		}
+
+		const rawId = body.deviceId || body.id || req.headers["x-worker-id"] || clientIp;
+		const { worker, error } = getOrRegisterWorker(rawId, body.type, clientIp);
+		if (!worker) {
+			securityStats.badPayloads400 += 1;
+			sendJson(res, 400, { ok: false, error });
+			return;
+		}
+
+		const nowMs = Date.now();
+		const elapsedSec = Math.max(1, (nowMs - worker.lastPostMs) / 1000);
+		worker.lastPostMs = nowMs;
+
+		const prevState = worker.reportedState;
+		if (body.fps !== undefined) {
+			worker.fps = clampNum(body.fps, 0, 1000, worker.fps);
+		}
+		if (body.budgetPct !== undefined) {
+			worker.budgetPct = clampNum(body.budgetPct, 0, 100, worker.budgetPct);
+		}
+		if (typeof body.state === "string") {
+			worker.reportedState = sanitizeShortTag(body.state, worker.reportedState, 12);
+		}
+		if (body.rateHps !== undefined) {
+			if (typeof body.rateHps === "number" && body.rateHps > CONFIG.MaxPlausibleHps) {
+				securityStats.sanityFlags += 1;
+				pushEvent("SEC", `Clamped abnormal rateHps from ${worker.slotLabel}`, C.Yellow);
+			}
+			worker.nowHps = clampNum(body.rateHps, 0, CONFIG.MaxPlausibleHps, worker.nowHps);
+		}
+		if (body.hashesDelta !== undefined) {
+			const maxDelta = elapsedSec * CONFIG.MaxPlausibleHps;
+			const rawDelta = typeof body.hashesDelta === "number" && Number.isFinite(body.hashesDelta) ? body.hashesDelta : 0;
+			if (rawDelta > maxDelta || rawDelta < 0) {
+				securityStats.sanityFlags += 1;
+				pushEvent("SEC", `Clamped abnormal hashesDelta from ${worker.slotLabel}`, C.Yellow);
+			}
+			const hDelta = clampNum(rawDelta, 0, maxDelta, 0);
+			worker.totalHashes += hDelta;
+			worker.hashesOnJob += hDelta;
+			totalFleetHashes += hDelta;
+			if (pool.currentJob) pool.hashesOnCurrentJob += hDelta;
+		}
+		if (body.hitsDelta !== undefined) {
+			const hitDelta = clampNum(body.hitsDelta, 0, 1000000, 0);
+			worker.totalHits += hitDelta;
+			totalFleetHits += hitDelta;
+		}
+
+		if (prevState !== worker.reportedState) {
+			if (worker.reportedState === "FPS_PAUSED") {
+				pushEvent("FPS", `${worker.slotLabel} paused (${worker.fps.toFixed(1)} FPS)`, C.Yellow);
+			} else if (prevState === "FPS_PAUSED" && (worker.reportedState === "MINING" || worker.reportedState === "THROTTLED")) {
+				pushEvent("FPS", `${worker.slotLabel} resumed (${worker.fps.toFixed(1)} FPS @ ${worker.budgetPct}%)`, C.Green);
+			}
+		}
+
+		let shareStatus = null;
+		if (body.share && typeof body.share === "object") {
+			shareStatus = submitPoolShare(worker, body.share);
+		}
+
+		const clientJobVer = Number(body.jobVersion || 0);
+		const clientHasJob = body.hasJob !== false;
+		const needsNewJob =
+			!globalPaused &&
+			pool.loggedIn &&
+			pool.currentJob &&
+			(clientJobVer !== pool.jobVersion ||
+				worker.lastJobVersion !== pool.jobVersion ||
+				body.needLease === true ||
+				!worker.hasActiveLease ||
+				!clientHasJob);
+
+		const newJobPayload = needsNewJob ? buildWorkerJobPayload(worker) : null;
+		if (globalPaused || !pool.loggedIn || !pool.currentJob) {
+			worker.hasActiveLease = false;
+		}
+
+		sendJson(res, 200, {
+			ok: true,
+			slot: worker.slotLabel,
+			poolOnline: pool.loggedIn,
+			poolStatus: pool.state,
+			poolError: pool.lastError || null,
+			hadJob: pool.hadJob,
+			globalPaused,
+			jobVersion: pool.jobVersion,
+			job: newJobPayload,
+			retryAfterMs: !globalPaused && (!pool.loggedIn || !pool.currentJob) ? 1500 : 0,
+			shareStatus,
+			serverTime: Math.floor(Date.now() / 1000),
+		});
+		return;
+	}
+
+	if (req.method === "GET" && pathname === "/stats") {
+		const nowMs = Date.now();
+		const list = [];
+		for (const w of workers.values()) {
+			list.push({
+				slot: w.slotLabel,
+				type: w.type,
+				ip: w.ip,
+				status: getWorkerStatus(w, nowMs),
+				fps: Number(w.fps.toFixed(1)),
+				budgetPct: w.budgetPct,
+				nowHps: Number(w.nowHps.toFixed(1)),
+				avg5mHps: Number(w.avg5mHps.toFixed(1)),
+				totalHashes: w.totalHashes,
+				hashesOnJob: w.hashesOnJob,
+				assignedJobId: w.assignedJobId,
+				leaseId: w.leaseId,
+				lastSeenSec: Math.floor((nowMs - w.lastSeenMs) / 1000),
+			});
+		}
+		sendJson(res, 200, {
+			uptimeSec: Math.floor((nowMs - startTimeMs) / 1000),
+			security: {
+				mode: "HMAC-SHA256+ANTI-REPLAY",
+				activeSockets: securityStats.activeSockets,
+				maxSockets: CONFIG.MaxConnections,
+				uniqueIps30m: securityStats.seenIps.size,
+				sigFailures401: securityStats.sigFailures401,
+				replayBlocked: securityStats.replayBlocked,
+				preBodyDrops: securityStats.preBodyDrops,
+				sanityFlags: securityStats.sanityFlags,
+				poolTlsVerified: pool.tlsVerified,
+			},
+			pool: {
+				state: pool.state,
+				endpoint: pool.activeEndpointLabel,
+				connected: pool.connected,
+				loggedIn: pool.loggedIn,
+				pingMs: pool.pingMs,
+				hadJob: pool.hadJob,
+				lastJobId: pool.lastJobId,
+				jobId: pool.currentJob ? pool.currentJob.jobId : null,
+				diff: pool.currentJob ? pool.currentJob.diff : null,
+				hashesOnCurrentJob: pool.hashesOnCurrentJob,
+				lastError: pool.lastError || null,
+				accepted: pool.accepted,
+				rejected: pool.rejected,
+				stale: pool.stale,
+			},
+			hashvaultApi: {
+				status: hvApi.status,
+				hashRate: hvApi.hashRate,
+				avg1h: hvApi.avg1h,
+				validShares: hvApi.validShares,
+				invalidShares: hvApi.invalidShares,
+				staleShares: hvApi.staleShares,
+				effortPct: hvApi.effort,
+				workersOnline: hvApi.workersOnline,
+				confirmedXmr: formatXmr(hvApi.confirmedAtomic),
+				unconfirmedXmr: formatXmr(hvApi.unconfirmedAtomic),
+				totalPaidXmr: formatXmr(hvApi.totalPaidAtomic),
+				thresholdXmr: formatXmr(hvApi.thresholdAtomic),
+				banned: hvApi.banned,
+				error: hvApi.error || null,
+			},
+			fleet: {
+				totalRegistered: workers.size,
+				avg5mHps: computeAvg(fleetHistory5m),
+				peakNowHps,
+				peak5mHps,
+				totalHashes: totalFleetHashes,
+			},
+			workers: list,
+		});
+		return;
+	}
+});
+
+server.maxConnections = CONFIG.MaxConnections;
+server.requestTimeout = CONFIG.HttpTimeoutMs;
+server.headersTimeout = 5000;
+server.keepAliveTimeout = 5000;
+
+server.on("connection", (socket) => {
+	securityStats.activeSockets += 1;
+	socket.on("close", () => {
+		securityStats.activeSockets = Math.max(0, securityStats.activeSockets - 1);
+	});
+});
+
+// ============================================================================
+// 7. 3-SECOND TICK, STANDBY IDLE CHECK & ROLLING ANALYTICS
+// ============================================================================
+function sampleMetricsEvery3Sec() {
+	const nowMs = Date.now();
+	eventLoopLagMs = Math.max(0, nowMs - expectedTickAt);
+	expectedTickAt = nowMs + CONFIG.DashboardIntervalMs;
+
+	lastHttpRps = httpReqCountWindow / (CONFIG.DashboardIntervalMs / 1000);
+	httpReqCountWindow = 0;
+
+	for (const [ip, ts] of securityStats.seenIps.entries()) {
+		if (nowMs - ts > 1800000) securityStats.seenIps.delete(ip);
+	}
+	for (const [nonce, expMs] of securityStats.replayCache.entries()) {
+		if (nowMs >= expMs) securityStats.replayCache.delete(nonce);
+	}
+
+	let fleetNowHps = 0;
+	let onlineCount = 0;
+
+	for (const [deviceId, w] of workers.entries()) {
+		const ageMs = nowMs - w.lastSeenMs;
+
+		if (CONFIG.WorkerPruneAfterMs > 0 && ageMs > CONFIG.WorkerPruneAfterMs) {
+			workers.delete(deviceId);
+			pushEvent("PRUNE", `${w.slotLabel} pruned (offline > ${Math.round(CONFIG.WorkerPruneAfterMs / 60000)}m)`, C.Dim);
+			continue;
+		}
+
+		const status = getWorkerStatus(w, nowMs);
+		if (status === "OFFLINE") {
+			if (!w.wasOffline) {
+				w.wasOffline = true;
+				w.nowHps = 0;
+				pushEvent("OFF", `${w.slotLabel} offline (>30s no ping)`, C.Red);
+			}
+		} else {
+			onlineCount += 1;
+			lastAnyDeviceOnlineAt = nowMs;
+		}
+
+		const sampleRate = status === "WORKING" || status === "THROT" ? w.nowHps : 0;
+		fleetNowHps += sampleRate;
+
+		w.history5m.push(sampleRate);
+		if (w.history5m.length > CONFIG.FiveMinBuckets) w.history5m.shift();
+		w.avg5mHps = computeAvg(w.history5m);
+	}
+
+	if (
+		CONFIG.ConnectOnDeviceOnly &&
+		onlineCount === 0 &&
+		pool.state !== "STANDBY" &&
+		lastAnyDeviceOnlineAt > 0 &&
+		nowMs - lastAnyDeviceOnlineAt >= CONFIG.PoolIdleDisconnectMs
+	) {
+		disconnectPoolToStandby("No active devices for 90s; pool returning to STANDBY");
+	}
+
+	fleetHistory5m.push(fleetNowHps);
+	if (fleetHistory5m.length > CONFIG.FiveMinBuckets) fleetHistory5m.shift();
+
+	const avg5m = computeAvg(fleetHistory5m);
+	if (fleetNowHps > peakNowHps) peakNowHps = fleetNowHps;
+	if (avg5m > peak5mHps) peak5mHps = avg5m;
+}
+
+// ============================================================================
+// 8. PURE-TEXT ANSI DASHBOARD + JOB-HISTORY / HASHVAULT API DISPLAY
+// ============================================================================
+function buildSparkline(values, width) {
+	const blocks = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+	if (values.length === 0 || width <= 0) {
+		return C.Dim + "─".repeat(Math.max(0, width)) + C.Reset;
+	}
+	const slice = values.slice(-width);
+	let maxVal = 0;
+	for (let i = 0; i < slice.length; i++) if (slice[i] > maxVal) maxVal = slice[i];
+	const avgVal = computeAvg(slice);
+
+	let graph = "";
+	const padLeft = width - slice.length;
+	if (padLeft > 0) graph += C.Dim + "·".repeat(padLeft) + C.Reset;
+
+	for (let i = 0; i < slice.length; i++) {
+		const v = slice[i];
+		let idx = 0;
+		if (maxVal > 0) idx = Math.min(blocks.length - 1, Math.floor((v / maxVal) * (blocks.length - 1)));
+		let col = C.Green;
+		if (v <= 0) col = C.Dim;
+		else if (avgVal > 0 && v < avgVal * 0.7) col = C.Red;
+		else if (avgVal > 0 && v < avgVal * 0.92) col = C.Yellow;
+		graph += col + blocks[idx] + C.Reset;
+	}
+	return graph;
+}
+
+function buildFleetBar(working, throttled, paused, offline, barWidth) {
+	const total = working + throttled + paused + offline;
+	if (total === 0) {
+		return C.Dim + "[" + "░".repeat(barWidth) + "]" + C.Reset;
+	}
+	let wBlocks = Math.floor((working / total) * barWidth);
+	let tBlocks = Math.floor((throttled / total) * barWidth);
+	let pBlocks = Math.floor((paused / total) * barWidth);
+	let oBlocks = Math.floor((offline / total) * barWidth);
+	let rem = barWidth - (wBlocks + tBlocks + pBlocks + oBlocks);
+	const buckets = [
+		{ idx: 0, frac: ((working / total) * barWidth) % 1, count: working },
+		{ idx: 1, frac: ((throttled / total) * barWidth) % 1, count: throttled },
+		{ idx: 2, frac: ((paused / total) * barWidth) % 1, count: paused },
+		{ idx: 3, frac: ((offline / total) * barWidth) % 1, count: offline },
+	].sort((a, b) => b.frac - a.frac);
+	for (let i = 0; i < buckets.length && rem > 0; i++) {
+		if (buckets[i].count <= 0) continue;
+		if (buckets[i].idx === 0) wBlocks++;
+		else if (buckets[i].idx === 1) tBlocks++;
+		else if (buckets[i].idx === 2) pBlocks++;
+		else oBlocks++;
+		rem--;
+	}
+
+	return (
+		C.Dim + "[" + C.Reset +
+		C.Green + "█".repeat(wBlocks) + C.Reset +
+		C.Yellow + "▓".repeat(tBlocks) + C.Reset +
+		C.Yellow + "▒".repeat(pBlocks) + C.Reset +
+		C.Red + "░".repeat(oBlocks) + C.Reset +
+		C.Dim + "]" + C.Reset
+	);
+}
+
+function getSortedWorkers(nowMs) {
+	const arr = Array.from(workers.values());
+	const rank = { WORKING: 0, THROT: 1, WAIT_JOB: 2, PAUSED: 3, G_PAUSE: 4, OFFLINE: 5 };
+	const mode = SORT_MODES[sortModeIndex];
+
+	arr.sort((a, b) => {
+		if (mode === "SLOT") return a.slotNum - b.slotNum;
+		if (mode === "5M_HASH") {
+			if (b.avg5mHps !== a.avg5mHps) return b.avg5mHps - a.avg5mHps;
+			return a.slotNum - b.slotNum;
+		}
+		if (mode === "LOW_FPS") {
+			const sa = getWorkerStatus(a, nowMs);
+			const sb = getWorkerStatus(b, nowMs);
+			if (sa === "OFFLINE" && sb !== "OFFLINE") return 1;
+			if (sb === "OFFLINE" && sa !== "OFFLINE") return -1;
+			if (a.fps !== b.fps) return a.fps - b.fps;
+			return a.slotNum - b.slotNum;
+		}
+		const ra = rank[getWorkerStatus(a, nowMs)] ?? 9;
+		const rb = rank[getWorkerStatus(b, nowMs)] ?? 9;
+		if (ra !== rb) return ra - rb;
+		if (b.avg5mHps !== a.avg5mHps) return b.avg5mHps - a.avg5mHps;
+		return a.slotNum - b.slotNum;
+	});
+
+	return arr;
+}
+
+function getJobStatusBadge(onlineCount, fleetNowHps) {
+	if (pool.currentJob) {
+		const id8 = "#" + pool.currentJob.jobId.slice(0, 8);
+		if (onlineCount === 0) return `${C.Yellow}${id8} (NO DEVICES)${C.Reset}`;
+		if (pool.hashesOnCurrentJob <= 0 && fleetNowHps <= 0) return `${C.Yellow}${id8} (NO HASH)${C.Reset}`;
+		return `${C.Green}${id8} (HASHING)${C.Reset}`;
+	}
+	if (pool.hadJob && pool.lastJobId) {
+		const id8 = "#" + pool.lastJobId.slice(0, 8);
+		return `${C.Yellow}HAD ${id8} (${pool.state})${C.Reset}`;
+	}
+	if (pool.state === "STANDBY") return `${C.Dim}wait device${C.Reset}`;
+	return `${C.Yellow}wait pool (${pool.state})${C.Reset}`;
+}
+
+function renderDashboard() {
+	const nowMs = Date.now();
+	const cols = Math.max(44, process.stdout.columns || 80);
+	const rows = Math.max(18, process.stdout.rows || 34);
+	const isWide = cols >= 88;
+	const innerW = cols - 2;
+	const hr = C.Dim + "├" + "─".repeat(innerW) + "┤" + C.Reset;
+	const topBorder = C.Cyan + "┌" + "─".repeat(innerW) + "┐" + C.Reset;
+	const botBorder = C.Cyan + "└" + "─".repeat(innerW) + "┘" + C.Reset;
+
+	const boxLine = (content) => {
+		const clipped = clipVisible(content, innerW);
+		return C.Cyan + "│" + C.Reset + padRightVisible(clipped, innerW) + C.Cyan + "│" + C.Reset;
+	};
+
+	let working = 0, throttled = 0, paused = 0, offline = 0;
+	let fleetNowHps = 0;
+	let fpsSum = 0, fpsCount = 0, budgetSum = 0;
+
+	for (const w of workers.values()) {
+		const st = getWorkerStatus(w, nowMs);
+		if (st === "WORKING") {
+			working++;
+			fleetNowHps += w.nowHps;
+			fpsSum += w.fps;
+			fpsCount++;
+			budgetSum += w.budgetPct;
+		} else if (st === "THROT") {
+			throttled++;
+			fleetNowHps += w.nowHps;
+			fpsSum += w.fps;
+			fpsCount++;
+			budgetSum += w.budgetPct;
+		} else if (st === "PAUSED" || st === "G_PAUSE" || st === "WAIT_JOB") {
+			paused++;
+			fpsSum += w.fps;
+			fpsCount++;
+		} else {
+			offline++;
+		}
+	}
+
+	const onlineCount = working + throttled + paused;
+	const avg5m = computeAvg(fleetHistory5m);
+	const avg1m = computeAvg(fleetHistory5m.slice(-20));
+	const warmupSec = Math.min(300, fleetHistory5m.length * 3);
+	const warmupTag =
+		fleetHistory5m.length < CONFIG.FiveMinBuckets
+			? `${C.Dim}(${formatDuration(warmupSec * 1000).slice(3)}/05:00)${C.Reset}`
+			: `${C.Green}(LOCKED 5m)${C.Reset}`;
+
+	let trendStr = `${C.Dim}--${C.Reset}`;
+	if (avg5m > 0) {
+		const pct = ((avg1m - avg5m) / avg5m) * 100;
+		if (pct >= 1) trendStr = `${C.Green}▲ +${pct.toFixed(1)}%${C.Reset}`;
+		else if (pct <= -1) trendStr = `${C.Yellow}▼ ${pct.toFixed(1)}%${C.Reset}`;
+		else trendStr = `${C.Cyan}● ${pct.toFixed(1)}%${C.Reset}`;
+	}
+
+	const avgFps = fpsCount > 0 ? (fpsSum / fpsCount).toFixed(1) : "0.0";
+	const activeCount = working + throttled;
+	const avgBudget = activeCount > 0 ? Math.round(budgetSum / activeCount) : 0;
+
+	const rssMb = (process.memoryUsage().rss / 1048576).toFixed(1);
+	const uptimeStr = formatDuration(nowMs - startTimeMs);
+	const lanIp = getSafeLanIps()[0];
+	const loadStr = getSafeLoadAvg();
+
+	let poolStateStr;
+	if (pool.loggedIn) {
+		poolStateStr = `${C.Green}${pool.state}${C.Reset} ${C.Dim}(${pool.pingMs !== null ? pool.pingMs + "ms" : "--"})${C.Reset}`;
+	} else if (pool.state === "STANDBY") {
+		poolStateStr = `${C.Cyan}STANDBY (need dev)${C.Reset}`;
+	} else if (pool.connected || pool.connecting) {
+		poolStateStr = `${C.Yellow}${pool.state}...${C.Reset}`;
+	} else {
+		poolStateStr = `${C.Red}${pool.state}${C.Reset}`;
+	}
+
+	const totalShares = pool.accepted + pool.rejected + pool.stale;
+	const acceptPct = totalShares > 0 ? ((pool.accepted / totalShares) * 100).toFixed(1) : "100.0";
+	const jobBadge = getJobStatusBadge(onlineCount, fleetNowHps);
+	const diffNum = pool.currentJob ? pool.currentJob.diff : 72000;
+	const ettsStr = avg5m > 0.05 ? formatDuration((diffNum / avg5m) * 1000) : "∞";
+
+	const secBadge = `${C.Green}HMAC-SHA256 | ANTI-REPLAY${C.Reset}`;
+	const poolTlsBadge = pool.tlsVerified
+		? `${C.Green}VERIFIED (${pool.tlsProtocol})${C.Reset}`
+		: pool.connected
+		? `${C.Yellow}PLAIN/UNVER${C.Reset}`
+		: `${C.Dim}--${C.Reset}`;
+	const lagColor = eventLoopLagMs > 250 ? C.Red : eventLoopLagMs > 80 ? C.Yellow : C.Green;
+	const sigCol = securityStats.sigFailures401 > 0 ? C.Red : C.Green;
+	const repCol = securityStats.replayBlocked > 0 ? C.Yellow : C.Green;
+	const sanCol = securityStats.sanityFlags + securityStats.badPayloads400 + securityStats.oversized413 > 0 ? C.Yellow : C.Green;
+	const ep = CONFIG.PoolEndpoints[pool.endpointIndex] || CONFIG.PoolEndpoints[0];
+
+	const lines = [];
+	lines.push(topBorder);
+
+	const pauseBanner = globalPaused ? ` ${C.Red}[GLOBAL PAUSED]${C.Reset}` : "";
+	const discBadge = discordState.enabled
+		? discordState.lastError
+			? `${C.Yellow}DC:${discordState.lastError}${C.Reset}`
+			: `${C.Green}DC:ON(${discordState.sentCount})${C.Reset}`
+		: `${C.Dim}DC:OFF${C.Reset}`;
+	lines.push(
+		boxLine(
+			` ${C.Bold}${C.Cyan}DSproject BRIDGE & ANALYST v3.1${C.Reset}${pauseBanner}  ${C.Dim}| Up: ${uptimeStr} | ${C.Reset}${discBadge}`
+		)
+	);
+	lines.push(hr);
+
+	if (isWide) {
+		const left1 = ` ${C.Cyan}HTTP:${C.Reset} http://${lanIp}:${CONFIG.HttpPort}  ${C.Dim}Req/s:${C.Reset} ${lastHttpRps.toFixed(1)}  ${C.Dim}RAM:${C.Reset} ${rssMb}MB  ${C.Dim}Load:${C.Reset} ${loadStr}`;
+		const right1 = `${C.Cyan}POOL:${C.Reset} ${ep.host}:${ep.port} [${poolStateStr}]  ${C.Dim}Job:${C.Reset} ${jobBadge}`;
+		lines.push(boxLine(padRightVisible(left1, Math.floor(innerW * 0.48)) + right1));
+	} else {
+		lines.push(boxLine(` ${C.Cyan}HTTP:${C.Reset} http://${lanIp}:${CONFIG.HttpPort} ${C.Dim}| RAM:${rssMb}MB | Req/s:${lastHttpRps.toFixed(1)}${C.Reset}`));
+		lines.push(boxLine(` ${C.Cyan}POOL:${C.Reset} ${ep.host}:${ep.port} [${poolStateStr}] ${C.Dim}Job:${C.Reset}${jobBadge}`));
+	}
+
+	if (pool.lastError) {
+		lines.push(boxLine(` ${C.Red}POOL ERR:${C.Reset} ${C.Yellow}${pool.lastError}${C.Reset} ${C.Dim}(${pool.activeEndpointLabel})${C.Reset}`));
+	}
+
+	if (hvApi.status === "OK") {
+		const ageSec = Math.floor((nowMs - hvApi.lastOkAt) / 1000);
+		if (isWide) {
+			lines.push(
+				boxLine(
+					` ${C.Cyan}HV API:${C.Reset} ${C.Green}OK${C.Reset}${C.Dim}(${ageSec}s)${C.Reset}  ` +
+					`${C.Dim}Rate:${C.Reset} ${formatRate(hvApi.hashRate)}/${formatRate(hvApi.avg1h)}  ` +
+					`${C.Dim}Shares:${C.Reset} ${hvApi.validShares}/${hvApi.invalidShares}/${hvApi.staleShares}  ` +
+					`${C.Dim}Effort:${C.Reset} ${hvApi.effort.toFixed(1)}%  ` +
+					`${C.Dim}Bal:${C.Reset} ${C.Green}${formatXmr(hvApi.confirmedAtomic)}${C.Reset}+${C.Yellow}${formatXmr(hvApi.unconfirmedAtomic)}${C.Reset} XMR  ` +
+					`${C.Dim}Wrk:${C.Reset} ${hvApi.workersOnline}`
+				)
+			);
+		} else {
+			lines.push(
+				boxLine(
+					` ${C.Cyan}HV API:${C.Reset} ${C.Green}OK${C.Reset} ${formatRate(hvApi.hashRate)}H/s ${C.Dim}Eff:${C.Reset}${hvApi.effort.toFixed(0)}% ${C.Dim}Bal:${C.Reset}${formatXmr(hvApi.confirmedAtomic + hvApi.unconfirmedAtomic)}`
+				)
+			);
+		}
+	} else {
+		lines.push(
+			boxLine(` ${C.Cyan}HV API:${C.Reset} ${hvApi.status === "OFF" ? C.Dim + "OFF" : C.Yellow + hvApi.status}${C.Reset} ${C.Dim}${hvApi.error || ""}${C.Reset}`)
+		);
+	}
+
+	if (isWide) {
+		lines.push(
+			boxLine(
+				` ${C.Cyan}HOST SEC:${C.Reset} [${secBadge}]  ` +
+				`${C.Dim}Sig401:${C.Reset} ${sigCol}${securityStats.sigFailures401}${C.Reset}  ` +
+				`${C.Dim}Replay:${C.Reset} ${repCol}${securityStats.replayBlocked}${C.Reset}  ` +
+				`${C.Dim}Sanity:${C.Reset} ${sanCol}${securityStats.sanityFlags}${C.Reset}  ` +
+				`${C.Dim}Socks:${C.Reset} ${securityStats.activeSockets}/${CONFIG.MaxConnections}  ` +
+				`${C.Dim}IPs:${C.Reset} ${securityStats.seenIps.size}  ` +
+				`${C.Dim}Lag:${C.Reset} ${lagColor}${eventLoopLagMs}ms${C.Reset}  ` +
+				`${C.Dim}TLS:${C.Reset} ${poolTlsBadge}`
+			)
+		);
+	} else {
+		lines.push(
+			boxLine(
+				` ${C.Cyan}SEC:${C.Reset} [HMAC] ${C.Dim}401:${C.Reset}${sigCol}${securityStats.sigFailures401}${C.Reset} ${C.Dim}Rep:${C.Reset}${repCol}${securityStats.replayBlocked}${C.Reset} ${C.Dim}Sck:${C.Reset}${securityStats.activeSockets}/${CONFIG.MaxConnections} ${C.Dim}IPs:${C.Reset}${securityStats.seenIps.size}`
+			)
+		);
+	}
+
+	lines.push(hr);
+
+	const barW = isWide ? 22 : 12;
+	const fleetBar = buildFleetBar(working, throttled, paused, offline, barW);
+	lines.push(
+		boxLine(
+			` ${C.Bold}FLEET:${C.Reset} ${fleetBar} ${C.Green}${working} Work${C.Reset} ${C.Yellow}${throttled} Thrt ${paused} Paus${C.Reset} ${C.Red}${offline} Off${C.Reset} ${C.Dim}(Tot:${workers.size}/${CONFIG.MaxWorkers})${C.Reset}`
+		)
+	);
+
+	lines.push(
+		boxLine(
+			` ${C.Cyan}NOW:${C.Reset} ${C.Bold}${formatRate(fleetNowHps)} H/s${C.Reset}  ` +
+			`${C.Cyan}1m:${C.Reset} ${formatRate(avg1m)}  ` +
+			`${C.Magenta}${C.Bold}5m AVG:${C.Reset} ${C.Bold}${formatRate(avg5m)} H/s${C.Reset} ${warmupTag}  ` +
+			`Trend: ${trendStr}`
+		)
+	);
+
+	lines.push(
+		boxLine(
+			` ${C.Dim}Peak Now:${C.Reset} ${C.Magenta}${formatRate(peakNowHps)}${C.Reset}  ` +
+			`${C.Dim}Peak 5m:${C.Reset} ${C.Magenta}${formatRate(peak5mHps)}${C.Reset}  ` +
+			`${C.Dim}Avg FPS:${C.Reset} ${avgFps} (${avgBudget}% bgt)  ` +
+			`${C.Dim}Hashes:${C.Reset} ${formatNumber(totalFleetHashes)}`
+		)
+	);
+
+	lines.push(
+		boxLine(
+			` ${C.Cyan}POOL SHARES:${C.Reset} ${C.Green}${pool.accepted} Acc${C.Reset} / ${C.Red}${pool.rejected} Rej${C.Reset} / ${C.Yellow}${pool.stale} Stl${C.Reset} ` +
+			`${C.Dim}(${acceptPct}%)${C.Reset}  ${C.Dim}Diff:${C.Reset} ${diffNum}  ${C.Dim}ETTS:${C.Reset} ${ettsStr}`
+		)
+	);
+
+	const sparkLabel = ` ${C.Cyan}5m GRAPH:${C.Reset} `;
+	const sparkW = Math.max(10, innerW - visibleLength(sparkLabel) - 2);
+	lines.push(boxLine(sparkLabel + buildSparkline(fleetHistory5m, sparkW)));
+
+	lines.push(hr);
+
+	const sortedWorkers = getSortedWorkers(nowMs);
+	const fixedOtherRows = lines.length + 1 + 1 + 5 + 2;
+	const maxTableRows = Math.max(2, rows - fixedOtherRows);
+	const totalPages = Math.max(1, Math.ceil(sortedWorkers.length / maxTableRows));
+	if (currentPage >= totalPages) currentPage = totalPages - 1;
+	if (currentPage < 0) currentPage = 0;
+
+	const startIdx = currentPage * maxTableRows;
+	const pageWorkers = sortedWorkers.slice(startIdx, startIdx + maxTableRows);
+	const sortName = SORT_MODES[sortModeIndex];
+
+	if (isWide) {
+		lines.push(
+			boxLine(
+				` ${C.Bold}${C.Dim}SLOT  TYPE STAT   FPS    BGT  NOW H/s   5m AVG    HASHES   SHARES  SEEN${C.Reset}   ${C.Dim}[Sort:${sortName} Pg:${currentPage + 1}/${totalPages}]${C.Reset}`
+			)
+		);
+	} else {
+		lines.push(
+			boxLine(
+				` ${C.Bold}${C.Dim}SLOT ST   FPS  BGT  NOW    5mAVG  SEEN${C.Reset} ${C.Dim}[P${currentPage + 1}/${totalPages}]${C.Reset}`
+			)
+		);
+	}
+
+	if (pageWorkers.length === 0) {
+		lines.push(boxLine(` ${C.Dim}Waiting for device (/job or /submit) -> pool wakes automatically...${C.Reset}`));
+	} else {
+		for (const w of pageWorkers) {
+			const st = getWorkerStatus(w, nowMs);
+			let stColor = C.Green, stTag = "WORK";
+			if (st === "THROT") { stColor = C.Yellow; stTag = "THRT"; }
+			else if (st === "PAUSED") { stColor = C.Yellow; stTag = "PAUS"; }
+			else if (st === "G_PAUSE") { stColor = C.Yellow; stTag = "GPAU"; }
+			else if (st === "WAIT_JOB") { stColor = C.Cyan; stTag = "WAIT"; }
+			else if (st === "OFFLINE") { stColor = C.Red; stTag = "OFF "; }
+
+			let fpsCol = C.Green;
+			if (st === "OFFLINE") fpsCol = C.Dim;
+			else if (w.fps <= 7) fpsCol = C.Red;
+			else if (w.fps < 15) fpsCol = C.Yellow;
+
+			const seenSec = Math.floor((nowMs - w.lastSeenMs) / 1000);
+			const seenStr = seenSec >= 60 ? `${Math.floor(seenSec / 60)}m${seenSec % 60}s` : `${seenSec}s`;
+
+			if (isWide) {
+				lines.push(
+					boxLine(
+						` ${C.Cyan}${padRightVisible(w.slotLabel, 5)}${C.Reset} ` +
+						`${padRightVisible(w.type, 4)} ` +
+						`${stColor}${padRightVisible(stTag, 6)}${C.Reset} ` +
+						`${fpsCol}${padLeftVisible(w.fps.toFixed(1), 5)}${C.Reset} ` +
+						`${padLeftVisible(w.budgetPct + "%", 4)} ` +
+						`${padLeftVisible(formatRate(st === "OFFLINE" ? 0 : w.nowHps), 8)} ` +
+						`${C.Magenta}${padLeftVisible(formatRate(w.avg5mHps), 8)}${C.Reset} ` +
+						`${padLeftVisible(formatNumber(w.totalHashes), 9)} ` +
+						`${padLeftVisible(`${w.sharesAccepted}/${w.sharesRejected}`, 7)} ` +
+						`${C.Dim}${padLeftVisible(seenStr, 6)}${C.Reset}`
+					)
+				);
+			} else {
+				lines.push(
+					boxLine(
+						` ${C.Cyan}${padRightVisible(w.slotLabel, 4)}${C.Reset} ` +
+						`${stColor}${stTag}${C.Reset} ` +
+						`${fpsCol}${padLeftVisible(w.fps.toFixed(0), 3)}${C.Reset} ` +
+						`${padLeftVisible(w.budgetPct + "%", 4)} ` +
+						`${padLeftVisible(formatRate(st === "OFFLINE" ? 0 : w.nowHps), 6)} ` +
+						`${C.Magenta}${padLeftVisible(formatRate(w.avg5mHps), 6)}${C.Reset} ` +
+						`${C.Dim}${padLeftVisible(seenStr, 5)}${C.Reset}`
+					)
+				);
+			}
+		}
+	}
+
+	lines.push(hr);
+
+	for (let i = 0; i < 5; i++) {
+		const ev = events[i];
+		if (!ev) {
+			lines.push(boxLine(""));
+		} else {
+			lines.push(
+				boxLine(` ${C.Dim}[${ev.ts}]${C.Reset} ${C.Cyan}[${ev.tag}]${C.Reset} ${ev.color}${ev.message}${C.Reset}`)
+			);
+		}
+	}
+
+	lines.push(botBorder);
+	lines.push(
+		clipVisible(
+			` ${C.Dim}Keys:${C.Reset} [P]Pause [S]Sort [N/B]Page [C]ClearOff [F]Reconnect [D]Discord [R]Reset [Q]Quit`,
+			cols
+		)
+	);
+
+	let output = "\x1b[H";
+	for (let i = 0; i < lines.length; i++) {
+		output += lines[i] + "\x1b[K" + (i < lines.length - 1 ? "\n" : "");
+	}
+	output += "\x1b[J";
+	process.stdout.write(output);
+}
+
+// ============================================================================
+// 9. DISCORD SUMMARY, PERSISTENCE & HOTKEYS
+// ============================================================================
+function sendDiscordSummary(reason = "Periodic Summary") {
+	if (!discordState.enabled) return;
+	const nowMs = Date.now();
+	let working = 0, throttled = 0, paused = 0, offline = 0, fleetNowHps = 0;
+	for (const w of workers.values()) {
+		const st = getWorkerStatus(w, nowMs);
+		if (st === "WORKING") { working++; fleetNowHps += w.nowHps; }
+		else if (st === "THROT") { throttled++; fleetNowHps += w.nowHps; }
+		else if (st === "PAUSED" || st === "G_PAUSE" || st === "WAIT_JOB") paused++;
+		else offline++;
+	}
+	const avg5m = computeAvg(fleetHistory5m);
+	const jobText = pool.currentJob
+		? `#${pool.currentJob.jobId.slice(0, 8)} (h:${pool.currentJob.height}, diff:${pool.currentJob.diff})`
+		: pool.hadJob
+		? `HAD #${(pool.lastJobId || "").slice(0, 8)} (${pool.state})`
+		: `None (${pool.state})`;
+
+	sendDiscordPayload({
+		username: "DSproject Bridge",
+		embeds: [
+			{
+				title: `DSproject Fleet Digest — ${reason}`,
+				color: pool.loggedIn ? 0x57f287 : pool.lastError ? 0xed4245 : 0x3498db,
+				fields: [
+					{
+						name: "Fleet",
+						value: `Now: **${formatRate(fleetNowHps)} H/s** | 5m: **${formatRate(avg5m)} H/s** | Peak: **${formatRate(peakNowHps)} H/s**\nWorkers: ${working} Work / ${throttled} Thrt / ${paused} Paus / ${offline} Off (Tot ${workers.size})`,
+						inline: false,
+					},
+					{
+						name: "Pool & Job",
+						value: `Endpoint: ${pool.activeEndpointLabel} (**${pool.state}**)\nJob: ${jobText}\nShares: ${pool.accepted} Acc / ${pool.rejected} Rej / ${pool.stale} Stl${pool.lastError ? `\nLastErr: \`${pool.lastError}\`` : ""}`,
+						inline: false,
+					},
+					{
+						name: "HashVault API v3",
+						value: hvApi.status === "OK"
+							? `Rate: ${formatRate(hvApi.hashRate)} H/s (1h ${formatRate(hvApi.avg1h)}) | Effort: ${hvApi.effort.toFixed(1)}%\nBalance: **${formatXmr(hvApi.confirmedAtomic)}** conf + ${formatXmr(hvApi.unconfirmedAtomic)} unconf XMR (Workers: ${hvApi.workersOnline})`
+							: `Status: ${hvApi.status} ${hvApi.error || ""}`,
+						inline: false,
+					},
+					{
+						name: "Host Security",
+						value: `401: ${securityStats.sigFailures401} | Replay: ${securityStats.replayBlocked} | Sanity: ${securityStats.sanityFlags} | Socks: ${securityStats.activeSockets}/${CONFIG.MaxConnections}`,
+						inline: false,
+					},
+				],
+				timestamp: new Date().toISOString(),
+			},
+		],
+	});
+}
+
+function saveStats() {
+	try {
+		const snapshot = {
+			savedAt: Date.now(),
+			totalFleetHashes,
+			totalFleetHits,
+			peakNowHps,
+			peak5mHps,
+			poolAccepted: pool.accepted,
+			poolRejected: pool.rejected,
+			poolStale: pool.stale,
+		};
+		const tmpFile = CONFIG.StatsFile + ".tmp";
+		fs.writeFileSync(tmpFile, JSON.stringify(snapshot, null, 2));
+		fs.renameSync(tmpFile, CONFIG.StatsFile);
+	} catch (_) {}
+}
+
+function loadStats() {
+	try {
+		if (!fs.existsSync(CONFIG.StatsFile)) return;
+		const data = JSON.parse(fs.readFileSync(CONFIG.StatsFile, "utf8"));
+		totalFleetHashes = Number(data.totalFleetHashes || 0);
+		totalFleetHits = Number(data.totalFleetHits || 0);
+		peakNowHps = Number(data.peakNowHps || 0);
+		peak5mHps = Number(data.peak5mHps || 0);
+		pool.accepted = Number(data.poolAccepted || 0);
+		pool.rejected = Number(data.poolRejected || 0);
+		pool.stale = Number(data.poolStale || 0);
+		pushEvent("INIT", "Loaded previous session totals", C.Cyan, true);
+	} catch (_) {}
+}
+
+let dashTimer = null;
+let saveTimer = null;
+let hvApiTimer = null;
+let discordFlushTimer = null;
+let discordSummaryTimer = null;
+
+function shutdown(code = 0) {
+	if (dashTimer) clearInterval(dashTimer);
+	if (saveTimer) clearInterval(saveTimer);
+	if (hvApiTimer) clearInterval(hvApiTimer);
+	if (discordFlushTimer) clearInterval(discordFlushTimer);
+	if (discordSummaryTimer) clearInterval(discordSummaryTimer);
+	if (pool.keepaliveTimer) clearInterval(pool.keepaliveTimer);
+	if (pool.reconnectTimer) clearTimeout(pool.reconnectTimer);
+	saveStats();
+
+	try { if (pool.socket) pool.socket.destroy(); } catch (_) {}
+	try { server.close(); } catch (_) {}
+
+	if (process.stdin.isTTY && typeof process.stdin.setRawMode === "function") {
+		try { process.stdin.setRawMode(false); } catch (_) {}
+	}
+	process.stdout.write("\x1b[?25h" + C.Reset + "\nBridge stopped cleanly.\n");
+	process.exit(code);
+}
+
+function setupHotkeys() {
+	if (!process.stdin.isTTY || typeof process.stdin.setRawMode !== "function") return;
+	process.stdin.setRawMode(true);
+	process.stdin.resume();
+	process.stdin.setEncoding("utf8");
+
+	process.stdin.on("data", (key) => {
+		const k = key.toLowerCase();
+		if (k === "\u0003" || k === "q") {
+			shutdown(0);
+			return;
+		}
+		if (k === "p") {
+			globalPaused = !globalPaused;
+			if (!globalPaused) {
+				for (const w of workers.values()) {
+					w.hasActiveLease = false;
+				}
+			}
+			pushEvent("HOST", globalPaused ? "Global PAUSE enabled" : "Global RESUME enabled", C.Yellow);
+			renderDashboard();
+		} else if (k === "s") {
+			sortModeIndex = (sortModeIndex + 1) % SORT_MODES.length;
+			pushEvent("HOST", `Sort mode -> ${SORT_MODES[sortModeIndex]}`, C.Cyan, true);
+			renderDashboard();
+		} else if (k === "n") {
+			currentPage += 1;
+			renderDashboard();
+		} else if (k === "b") {
+			currentPage = Math.max(0, currentPage - 1);
+			renderDashboard();
+		} else if (k === "c") {
+			const nowMs = Date.now();
+			let removed = 0;
+			for (const [id, w] of workers.entries()) {
+				if (getWorkerStatus(w, nowMs) === "OFFLINE") {
+					workers.delete(id);
+					removed++;
+				}
+			}
+			pushEvent("HOST", `Cleared ${removed} offline worker(s)`, C.Cyan);
+			renderDashboard();
+		} else if (k === "f") {
+			pool.lastError = "";
+			ensurePoolConnected("Manual pool reconnect triggered");
+			renderDashboard();
+		} else if (k === "d") {
+			if (discordState.enabled) {
+				sendDiscordSummary("Manual Trigger");
+				pushEvent("HOST", "Sent Discord summary embed", C.Green, true);
+			} else {
+				pushEvent("HOST", "Discord webhook not configured (set DISCORD_WEBHOOK)", C.Yellow, true);
+			}
+			renderDashboard();
+		} else if (k === "r") {
+			fleetHistory5m.length = 0;
+			peakNowHps = 0;
+			peak5mHps = 0;
+			totalFleetHashes = 0;
+			totalFleetHits = 0;
+			pool.accepted = 0;
+			pool.rejected = 0;
+			pool.stale = 0;
+			pool.lastError = "";
+			securityStats.sigFailures401 = 0;
+			securityStats.replayBlocked = 0;
+			securityStats.preBodyDrops = 0;
+			securityStats.badPayloads400 = 0;
+			securityStats.oversized413 = 0;
+			securityStats.sanityFlags = 0;
+			for (const w of workers.values()) {
+				w.history5m.length = 0;
+				w.avg5mHps = 0;
+				w.totalHashes = 0;
+				w.hashesOnJob = 0;
+				w.sharesAccepted = 0;
+				w.sharesRejected = 0;
+			}
+			pushEvent("HOST", "Session, 5m history & security counters reset", C.Magenta);
+			renderDashboard();
+		}
+	});
+}
+
+// ============================================================================
+// 10. BOOTSTRAP
+// ============================================================================
+if (require.main === module) {
+	loadStats();
+
+	if (!CONFIG.ConnectOnDeviceOnly) {
+		connectPool();
+	} else {
+		pushEvent("POOL", "Standby: waiting for first device before connecting pool", C.Cyan);
+	}
+
+	if (CONFIG.HashVaultApiEnabled) {
+		fetchHashVaultApi();
+		hvApiTimer = setInterval(fetchHashVaultApi, CONFIG.HashVaultApiIntervalMs);
+	}
+
+	if (discordState.enabled) {
+		discordFlushTimer = setInterval(flushDiscordQueue, CONFIG.DiscordFlushIntervalMs);
+		discordSummaryTimer = setInterval(() => sendDiscordSummary("Scheduled Digest"), CONFIG.DiscordSummaryIntervalMs);
+	}
+
+	server.listen(CONFIG.HttpPort, CONFIG.HttpHost, () => {
+		pushEvent("HTTP", `Direct HTTP ${CONFIG.HttpHost}:${CONFIG.HttpPort} (HMAC-SHA256 | Device-First)`, C.Green);
+		process.stdout.write("\x1b[?25l\x1b[2J\x1b[H");
+		renderDashboard();
+	});
+
+	server.on("error", (err) => {
+		process.stdout.write("\x1b[?25h" + C.Red + `\nHTTP Server Error: ${err.message}\n` + C.Reset);
+		process.exit(1);
+	});
+
+	dashTimer = setInterval(() => {
+		sampleMetricsEvery3Sec();
+		renderDashboard();
+	}, CONFIG.DashboardIntervalMs);
+
+	saveTimer = setInterval(saveStats, CONFIG.AutoSaveIntervalMs);
+
+	process.stdout.on("resize", () => {
+		process.stdout.write("\x1b[2J\x1b[H");
+		renderDashboard();
+	});
+
+	process.on("SIGINT", () => shutdown(0));
+	process.on("SIGTERM", () => shutdown(0));
+	setupHotkeys();
+}
+
+module.exports = {
+	CONFIG,
+	pool,
+	workers,
+	hvApi,
+	buildFleetBar,
+	computeTargetDiff,
+	formatXmr,
+	server,
+};
