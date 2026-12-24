@@ -1,6 +1,4 @@
 
----BEGIN SCRIPT: TradingAlgorithm.luau---
---!optimize 2
 -- ============================================================================
 -- TradingAlgorithm.luau  [v7.0.0 — Script 1 of 2]
 -- Upgrade of APL_AlgoPresets.luau:
