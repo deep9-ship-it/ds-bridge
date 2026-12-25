@@ -1,21 +1,17 @@
---!optimize 2
+
 -- ============================================================================
--- TradingAlgorithm.luau  [v11.0.0 — Script 1 of 2]
--- Complete v11 Upgrade (Live Diagnostic & Client-Module Driven):
---   • IngestBatchSnapshot(): Extracts real server Market/Confidence/Trades/AtMs
---     & Market.ByGrade from 50-key batch Exchange/Guide calls (~10ms/item!)
---   • Real Server Trades/Hr Velocity (Trades delta / AtMs delta) + Batch Prints
---   • Fixed Fair-Value Hierarchy (Live -> BatchMarket -> BatchGuide -> StaticGuide -> Prior)
+-- TradingAlgorithm.luau  [v10.0.0 — Script 1 of 2]
+-- Complete v10 Upgrade:
 --   • PickNextCandidate(): True OVERDRIVE Multi-Engine Diversity Slot Router
---   • PickBestSellPrice(): Multi-Unit Bid Probe + Equip.Quality God-Roll Protection
+--   • PickBestSellPrice(): Multi-Unit Bid Probe (safeQty 1..2 vs full dump)
 --   • Per-Item Adaptive bidBias (-6%..+6%) + Ghost-Bid / Outlier Guard
 --   • Two-Tier Time Series (short samples + 24x 30m hourlyBars -> todayLo/Hi)
---   • Market Heat Governor + 20s Sell Entry-Lag Accounting
---   • EvaluateActivePosition(): IsWaiting 4h-Limit Escape + ExpiresAtMs + Reprice Brake
+--   • Market Heat Governor (tradesPerMin + globalBuyPressure -> adaptive ROI)
+--   • Cross-Grade Arbitrage (D/0 vs S/4 vs X/5) + Category Momentum + MANUAL_DOCS
 -- ============================================================================
 
 local Algo = {}
-Algo.VERSION = "11.0.0-TradingAlgorithm"
+Algo.VERSION = "10.0.0-TradingAlgorithm"
 
 -- ============================================================================
 -- 1. Official Rarity & Category System (Color-Coded)
@@ -200,7 +196,7 @@ Algo.MANUAL_DOCS = {
 		{ name = "OVERDRIVE",     desc = "Fuses ALL engines (REACTIVE + STEADY + SNIPER + PROFIT + X-GRADE) with diversity slot routing." },
 		{ name = "AUTO",          desc = "Adapts automatically between SAFE, REACTIVE_FAST, OVERDRIVE & PROFIT based on heat, budget & slots." },
 		{ name = "REACTIVE_FAST", desc = "Exact-price taker: buys live profitable Asks at exact price & exits only at profitable Bid or refreshed Ask." },
-		{ name = "STEADY_FAST",   desc = "Targets affordable (<=26% budget) high-demand steady movers for smooth compounding." },
+		{ name = "STEADY_FAST",   desc = "Targets affordable (<=26% budget) high-demand steady movers for smooth 3-slot compounding." },
 		{ name = "PROFIT",        desc = "Targets wider spread Buy Offers and high-grade gear/charms with bigger per-trade gem margins." },
 		{ name = "SAFE",          desc = "Strict high-demand, verified Market items with deep buyer protection and conservative sizing." },
 		{ name = "SCALPER",       desc = "Rapid small-spread bundle flips on liquid stacks and quick charms." },
@@ -218,26 +214,19 @@ Algo.MANUAL_DOCS = {
 	},
 	RULES = {
 		"• FEE & TAX: Side='buy' pays 0 fee/tax. Side='sell' pays 10% Tax + Listing Fee (500 Low, 2.5K Mythic, 5K Lim, 10K Sec, 25K Div).",
-		"• BATCH MARKET INTEL: v11 parses Market/Confidence/Trades/AtMs across all 210 items in ~0.5s for real server velocity.",
-		"• RE-QUOTE & GRADE SYNC: v11 reads actual GradeOf + Equip.Quality on filled buys & re-quotes the live book before listing.",
+		"• RE-QUOTE ON SNIPE: v10 refreshes Ask/Bid immediately after buying a snipe so we sell at the true post-snipe book price.",
 		"• BID PROBE & CONSOLIDATION: Multi-unit Bid exits probe 1-2 units first; tiny partial buys buffer until >=60% filled.",
-		"• LIMIT & BIAS PROTECTION: Cancels stuck IsWaiting 4h-limit bids; 4+ zero-fill cancels trigger a 25m Bid-side cooldown.",
+		"• BID BIAS & COOLDOWN: Fast fills tighten margins (-1% bias); 4+ zero-fill cancels trigger a 25m Bid-side cooldown.",
+		"• HEAT GOVERNOR: Automatically tightens ROI during quiet hours and opens up during active server trading bursts.",
 	},
 }
 
-function Algo.GetOnlinePrior(info: any, staticGuides: { [string]: number }?): number
-	if not info then return 0 end
-	if type(info.Name) == "string" then
-		local low = info.Name:lower():gsub("%s+", " ")
-		if Algo.ONLINE_REF[low] then return Algo.ONLINE_REF[low] end
-		local stripped = low:gsub(" skin$", ""):gsub(" charm$", "")
-		local ref = Algo.ONLINE_REF[stripped] or Algo.ONLINE_REF[low .. " charm"] or Algo.ONLINE_REF[low .. " skin"]
-		if ref then return ref end
-	end
-	if type(staticGuides) == "table" and info.Key and staticGuides[info.Key] then
-		return tonumber(staticGuides[info.Key]) or 0
-	end
-	return 0
+function Algo.GetOnlinePrior(info: any): number
+	if not info or type(info.Name) ~= "string" then return 0 end
+	local low = info.Name:lower():gsub("%s+", " ")
+	if Algo.ONLINE_REF[low] then return Algo.ONLINE_REF[low] end
+	local stripped = low:gsub(" skin$", ""):gsub(" charm$", "")
+	return Algo.ONLINE_REF[stripped] or Algo.ONLINE_REF[low .. " charm"] or Algo.ONLINE_REF[low .. " skin"] or 0
 end
 
 function Algo.IsHot(key: string, info: any?): boolean
@@ -402,89 +391,8 @@ function Algo.SelfModifyPresets(learningDb: any): { string }
 end
 
 -- ============================================================================
--- 4. Two-Tier Timestamped Microstructure + Batch Market Intelligence
+-- 4. Two-Tier Timestamped Microstructure (short ticks + 24x 30m hourlyBars)
 -- ============================================================================
-local function recomputeDemandMetrics(st: any, info: any)
-	local listed = tonumber(st.listed) or 0
-	local ask = tonumber(st.ask) or 0
-	local bid = tonumber(st.bid) or 0
-	local mkt = tonumber(st.market) or (tonumber(st.batchMktPrice) or 0)
-	local rec = tonumber(st.recent) or 0
-	local uHr = tonumber(st.unitsBoughtPerHr) or 0
-	local rHr = tonumber(st.realTradesPerHr) or 0
-	local churn = tonumber(st.churnPerHr) or 0
-	local effVel = math.max(uHr, rHr)
-	local bidTight = (bid > 0 and ask > 0) and math.clamp(bid / ask, 0, 1) or 0
-	local confBonus = (st.mktConfidence == "high") and 12 or 0
-	local dScore = math.clamp(
-		math.min(32, churn * 1.5)
-		+ math.min(32, effVel * 0.85)
-		+ (bid > 0 and (10 + bidTight * 12) or 0)
-		+ (((mkt > 0 and rec > 0) or (st.serverTradesTotal or 0) >= 20) and 10 or 0)
-		+ confBonus
-		+ (Algo.IsHot(info.Key, info) and 10 or 0),
-		0, 100
-	)
-	st.demandScore = math.floor(dScore + 0.5)
-	local refPx = (mkt > 0 and mkt) or (rec > 0 and rec) or ask
-	st.gemVolPerHr = math.floor(effVel * math.max(0, refPx))
-	st.hoursSupply = (listed > 0) and (listed / math.max(0.15, effVel + churn * 0.25)) or 0
-	if dScore >= 75 then st.demandLabel = "EXTREME"; st.demandCol = Color3.fromRGB(56, 232, 145)
-	elseif dScore >= 52 then st.demandLabel = "HIGH"; st.demandCol = Color3.fromRGB(95, 215, 140)
-	elseif dScore >= 30 then st.demandLabel = "MODERATE"; st.demandCol = Color3.fromRGB(246, 198, 72)
-	elseif dScore >= 14 then st.demandLabel = "LOW"; st.demandCol = Color3.fromRGB(255, 148, 68)
-	else st.demandLabel = "DEAD"; st.demandCol = Color3.fromRGB(240, 82, 92) end
-end
-
-function Algo.IngestBatchSnapshot(st: any, info: any, g: number, l: number, batchQuote: any, guidePrice: number?, nowSec: number, rarity: string, category: string): { any }
-	local events = {}
-	if type(st) ~= "table" or not info then return events end
-	st.key = info.Key; st.g = g; st.l = l; st.rarity = rarity; st.category = category
-	if type(guidePrice) == "number" and guidePrice > 0 then
-		st.batchGuidePrice = guidePrice
-		if (st.guide or 0) <= 0 then st.guide = guidePrice end
-	end
-	if type(batchQuote) == "table" then
-		local qPx = tonumber(batchQuote.Price) or 0
-		local qTrades = tonumber(batchQuote.Trades)
-		local qConf = batchQuote.Confidence
-		local qAtMs = tonumber(batchQuote.AtMs) or 0
-		if qPx > 0 then
-			st.batchMktPrice = qPx
-			if (st.market or 0) <= 0 then st.market = qPx end
-		end
-		if type(qConf) == "string" then st.mktConfidence = qConf end
-		if qTrades then
-			local prevTrades = tonumber(st.lastBatchTrades)
-			local prevAtMs = tonumber(st.lastBatchAtMs) or 0
-			if prevTrades ~= nil and qTrades > prevTrades and qAtMs > prevAtMs and prevAtMs > 0 then
-				local dTrades = qTrades - prevTrades
-				local dtHr = math.max((qAtMs - prevAtMs) / 3600000, 1 / 360)
-				local instRate = math.min(3000, dTrades / dtHr)
-				st.realTradesPerHr = (st.realTradesPerHr or 0) * 0.60 + instRate * 0.40
-				if qPx > 0 then
-					events[#events + 1] = {
-						ts = nowSec, key = info.Key, name = info.Name, rarity = rarity, category = category, g = g, l = l,
-						units = dTrades, price = qPx, gems = dTrades * qPx, side = "TRADE_PRINT",
-					}
-				end
-			elseif (st.realTradesPerHr or 0) <= 0 and qTrades >= 20 and qConf == "high" then
-				-- Seed mild baseline velocity signal before second AtMs delta arrives
-				st.realTradesPerHr = math.min(25, qTrades * 0.04)
-			end
-			st.serverTradesTotal = qTrades
-			if qAtMs > 0 and (qAtMs > prevAtMs or prevTrades == nil) then
-				st.lastBatchTrades = qTrades
-				st.lastBatchAtMs = qAtMs
-			end
-		end
-	end
-	if not st.firstSeenAt or st.firstSeenAt == 0 then st.firstSeenAt = nowSec end
-	if not st.updatedAt or st.updatedAt == 0 then st.updatedAt = nowSec end
-	recomputeDemandMetrics(st, info)
-	return events
-end
-
 function Algo.IngestTimestampedSample(st: any, info: any, g: number, l: number, data: any, nowSec: number, rarity: string, category: string): { any }
 	local inferredTrades = {}
 	if type(st.samplesList) ~= "table" then st.samplesList = {} end
@@ -545,8 +453,7 @@ function Algo.IngestTimestampedSample(st: any, info: any, g: number, l: number, 
 	-- Two-Tier 30-Minute OHLC Summary Bars (24 bars = 12 hours of support/resistance memory!)
 	local barBucket = math.floor(nowSec / 1800) * 1800
 	local lastBar = st.hourlyBars[#st.hourlyBars]
-	local refPx = (mkt > 0 and mkt) or (rec > 0 and rec) or (tonumber(st.batchMktPrice) or 0)
-	if refPx <= 0 then refPx = ask end
+	local refPx = (mkt > 0 and mkt) or (rec > 0 and rec) or ask
 	if refPx > 0 then
 		if not lastBar or lastBar.t ~= barBucket then
 			st.hourlyBars[#st.hourlyBars + 1] = {
@@ -557,17 +464,16 @@ function Algo.IngestTimestampedSample(st: any, info: any, g: number, l: number, 
 			lastBar.n += 1
 			lastBar.avg = math.floor(lastBar.avg + (refPx - lastBar.avg) / lastBar.n)
 			if ask > 0 and ask < lastBar.loAsk then lastBar.loAsk = ask end
-			if bid > 0 and bid > lastBar.hiBid then lastBar.hiBid = bid end
+			if bid > lastBar.hiBid then lastBar.hiBid = bid end
 		end
 	end
 
-	local effMkt = (mkt > 0 and mkt) or (tonumber(st.batchMktPrice) or 0)
-	if effMkt > 0 then
-		st.mktHist[#st.mktHist + 1] = effMkt; while #st.mktHist > 24 do table.remove(st.mktHist, 1) end
+	if mkt > 0 then
+		st.mktHist[#st.mktHist + 1] = mkt; while #st.mktHist > 24 do table.remove(st.mktHist, 1) end
 		if (st.emaMarket or 0) > 0 then
-			st.volPct = (st.volPct or 0) * 0.75 + (math.abs(effMkt - st.emaMarket) / st.emaMarket * 100) * 0.25
-			st.emaMarket = st.emaMarket * 0.70 + effMkt * 0.30
-		else st.emaMarket = effMkt end
+			st.volPct = (st.volPct or 0) * 0.75 + (math.abs(mkt - st.emaMarket) / st.emaMarket * 100) * 0.25
+			st.emaMarket = st.emaMarket * 0.70 + mkt * 0.30
+		else st.emaMarket = mkt end
 	end
 	if ask > 0 then
 		st.askHist[#st.askHist + 1] = ask; while #st.askHist > 24 do table.remove(st.askHist, 1) end
@@ -576,13 +482,21 @@ function Algo.IngestTimestampedSample(st: any, info: any, g: number, l: number, 
 	st.listedHist[#st.listedHist + 1] = listed; while #st.listedHist > 24 do table.remove(st.listedHist, 1) end
 
 	st.ask = ask; st.bid = bid; st.listed = listed; st.forSale = forSale
-	st.market = (mkt > 0 and mkt) or (tonumber(st.batchMktPrice) or 0)
-	st.recent = rec
-	st.guide = (gui > 0 and gui) or (tonumber(st.batchGuidePrice) or 0)
-	st.rarity = rarity; st.category = category
+	st.market = mkt; st.recent = rec; st.guide = gui; st.rarity = rarity; st.category = category
 	st.samples = (st.samples or 0) + 1; if not st.firstSeenAt or st.firstSeenAt == 0 then st.firstSeenAt = nowSec end; st.updatedAt = nowSec
 
-	recomputeDemandMetrics(st, info)
+	local uHr, churn = st.unitsBoughtPerHr or 0, st.churnPerHr or 0
+	local bidTight = (bid > 0 and ask > 0) and math.clamp(bid / ask, 0, 1) or 0
+	local dScore = math.clamp(math.min(35, churn * 1.6) + math.min(30, uHr * 0.8) + (bid > 0 and (12 + bidTight * 13) or 0) + (mkt > 0 and rec > 0 and 10 or 0) + (Algo.IsHot(info.Key, info) and 12 or 0), 0, 100)
+	st.demandScore = math.floor(dScore + 0.5)
+	st.gemVolPerHr = math.floor(uHr * refPx)
+	st.hoursSupply = (listed > 0) and (listed / math.max(0.15, uHr + churn * 0.25)) or 0
+	if dScore >= 75 then st.demandLabel = "EXTREME"; st.demandCol = Color3.fromRGB(56, 232, 145)
+	elseif dScore >= 52 then st.demandLabel = "HIGH"; st.demandCol = Color3.fromRGB(95, 215, 140)
+	elseif dScore >= 30 then st.demandLabel = "MODERATE"; st.demandCol = Color3.fromRGB(246, 198, 72)
+	elseif dScore >= 14 then st.demandLabel = "LOW"; st.demandCol = Color3.fromRGB(255, 148, 68)
+	else st.demandLabel = "DEAD"; st.demandCol = Color3.fromRGB(240, 82, 92) end
+
 	return inferredTrades
 end
 
@@ -662,6 +576,7 @@ function Algo.ComputeIndicators(st: any, fairRef: number): any
 	local trend = (ema10 > 0) and ((ema3 > ema10 * 1.015 and "UP") or (ema3 < ema10 * 0.975 and "DOWN") or "FLAT") or "FLAT"
 	local twapFair, slopePctMin, accelPctMin = computeTimestampedDynamics(st, fairRef)
 
+	-- Multi-Hour Range from Two-Tier hourlyBars
 	local todayLo, todayHi = (ask > 0 and ask or fairRef), fairRef
 	if type(st.hourlyBars) == "table" then
 		for _, hb in ipairs(st.hourlyBars) do
@@ -700,7 +615,6 @@ end
 
 function Algo.ClassifyThought(st: any, ind: any, fairRef: number, hot: boolean, netOk: boolean): (string, Color3, string, boolean)
 	local listed, ask, bid, churn = st.listed or 0, st.ask or 0, st.bid or 0, st.churnPerHr or 0
-	local effVel = math.max(churn, st.realTradesPerHr or 0)
 	if bid > 0 and ask > 0 and bid > ask and netOk then return "INSTANT WIN", Color3.fromRGB(56, 230, 140), "Top Buyer > Cheapest Ask!", false
 	elseif listed == 0 and ask == 0 then return "NO SUPPLIES", Color3.fromRGB(190, 130, 255), "Zero listings — avoid buying", true
 	elseif ind.squeeze then return "SUPPLY SQUEEZE", Color3.fromRGB(255, 212, 84), "Supply dropping while Ask climbs!", false
@@ -708,9 +622,9 @@ function Algo.ClassifyThought(st: any, ind: any, fairRef: number, hot: boolean, 
 	elseif ind.isDropping or (ind.rsi < 28 and ind.slopePctMin < -1.0 and listed >= 12) then return "PRICE DROPPING", Color3.fromRGB(255, 148, 68), "Sellers dumping cheaper — waiting", true
 	elseif ind.rsi > 78 and ind.pctB > 0.95 then return "OVERPRICED SPIKE", Color3.fromRGB(240, 92, 96), "Recent price spike — skipping", true
 	elseif ask > 0 and fairRef > 0 and (ask <= fairRef * 0.85 or ind.zScore <= -1.35) and not ind.isDropping then return "CHEAP DEAL", Color3.fromRGB(72, 220, 140), "Below TWAP/Market range", false
-	elseif (hot or effVel >= 6 or (st.demandScore or 0) >= 52) and ind.atrPct <= 9.5 and netOk then return "HOT & STEADY", Color3.fromRGB(90, 215, 145), "High steady demand & smooth flips", false
-	elseif (hot or effVel >= 4) and ind.atrPct > 9.5 then return "FAST • SWINGING", Color3.fromRGB(255, 206, 74), "Fast with wider price swings", false
-	elseif listed > 0 and listed <= 14 and effVel < 5 and (st.demandScore or 0) >= 20 then return "RARE • SLOW SELL", Color3.fromRGB(95, 175, 255), "Scarce supply; slower hold", false
+	elseif (hot or churn >= 8 or (st.demandScore or 0) >= 52) and ind.atrPct <= 9.5 and netOk then return "HOT & STEADY", Color3.fromRGB(90, 215, 145), "High steady demand & smooth flips", false
+	elseif (hot or churn >= 5) and ind.atrPct > 9.5 then return "FAST • SWINGING", Color3.fromRGB(255, 206, 74), "Fast with wider price swings", false
+	elseif listed > 0 and listed <= 14 and churn < 5 and (st.demandScore or 0) >= 20 then return "RARE • SLOW SELL", Color3.fromRGB(95, 175, 255), "Scarce supply; slower hold", false
 	else return "OVERSUPPLIED", Color3.fromRGB(240, 92, 96), "Oversupplied or stagnant — avoided", true end
 end
 
@@ -730,8 +644,7 @@ function Algo.AggregateMarketPulse(marketStats: { [string]: any }, allCells: { a
 	for _, c in ipairs(Algo.CATEGORY_LIST) do byCategory[c] = { count = 0, demandSum = 0, avgDemand = 0 } end
 	local totalDemand, totalCells, totalUnitsHr, bpSum, bpCnt = 0, 0, 0, 0, 0
 	for _, st in pairs(marketStats or {}) do
-		local r, cat, d = st.rarity or "COMMON", st.category or "ITEMS", st.demandScore or 0
-		local u = math.max(st.unitsBoughtPerHr or 0, st.realTradesPerHr or 0)
+		local r, cat, d, u = st.rarity or "COMMON", st.category or "ITEMS", st.demandScore or 0, st.unitsBoughtPerHr or 0
 		totalDemand += d; totalCells += 1; totalUnitsHr += u
 		if st.buyPressurePct then bpSum += st.buyPressurePct; bpCnt += 1 end
 		if byRarity[r] then byRarity[r].count += 1; byRarity[r].demandSum += d end
@@ -783,6 +696,7 @@ function Algo.ComputeAdaptivePolicy(pd: any, ex: any, memCfg: any, learningDb: a
 	local maxPctPerSlot = preset.maxBudgetPct or math.clamp(math.floor(100 / math.max(2, slotCap)), 18, 42)
 	if recentLosses >= 2 then maxPctPerSlot = math.min(maxPctPerSlot, 22) end
 
+	-- Market Activity Heat Governor
 	local minRoi = preset.minRoiPct
 	if tradesPerMin >= 2.5 and globBP >= 55 then minRoi = math.max(5, minRoi - 1.5)
 	elseif tradesPerMin < 0.5 or globBP <= 38 then minRoi += 2.0 end
@@ -813,16 +727,10 @@ local function computeKellyFraction(pWin: number, profitGems: number, riskGems: 
 	return math.clamp(((pWin * b - (1 - pWin)) / math.max(0.05, b)) * 0.35, math.min(0.10, maxCapFrac), maxCapFrac)
 end
 
--- Multi-Unit Bid Probe + Equip.Quality God-Roll Protection
-function Algo.PickBestSellPrice(buyPrice: number, qty: number, info: any, st: any, ex: any?, ctx: any, pol: any, fallbackTarget: number, isInvSell: boolean?, quality: number?): (number?, string, number)
+-- Multi-Unit Bid Probe (never dumps a huge 10-stack into a 1-unit Bid!)
+function Algo.PickBestSellPrice(buyPrice: number, qty: number, info: any, st: any, ex: any?, ctx: any, pol: any, fallbackTarget: number, isInvSell: boolean?): (number?, string, number)
 	local ask, bid, mkt = st and (tonumber(st.ask) or 0) or 0, st and (tonumber(st.bid) or 0) or 0, st and (tonumber(st.market) or 0) or 0
-	local isGodRoll = (info and info.Type == "gear" and type(quality) == "number" and quality >= 0.85)
-	local adjFallback = fallbackTarget
-	if isGodRoll and adjFallback > 0 then
-		local qMult = (quality :: number >= 0.93) and 1.15 or 1.08
-		adjFallback = Algo.AvoidRoundWall(math.floor(adjFallback * qMult), false)
-	end
-	if bid > 0 and ctx and ctx.calcNetProfit and not isGodRoll then
+	if bid > 0 and ctx and ctx.calcNetProfit then
 		local probeQty = (info and info.Kind == "fungible" and qty > 2) and math.min(2, qty) or qty
 		local bidNet = ctx.calcNetProfit(buyPrice, bid, probeQty, info, ex)
 		local roi = (buyPrice > 0) and (bidNet / math.max(1, buyPrice * probeQty) * 100) or 100
@@ -831,15 +739,11 @@ function Algo.PickBestSellPrice(buyPrice: number, qty: number, info: any, st: an
 		end
 	end
 	if pol and pol.exactOnly and ctx and ctx.calcNetProfit then
-		if ask > 0 and (isInvSell or ctx.calcNetProfit(buyPrice, ask, qty, info, ex) > 0) then
-			return isGodRoll and math.max(ask, adjFallback) or ask, "EXACT_ASK", qty
-		end
-		if mkt > 0 and (isInvSell or ctx.calcNetProfit(buyPrice, mkt, qty, info, ex) > 0) then
-			return isGodRoll and math.max(mkt, adjFallback) or mkt, "EXACT_MKT", qty
-		end
+		if ask > 0 and (isInvSell or ctx.calcNetProfit(buyPrice, ask, qty, info, ex) > 0) then return ask, "EXACT_ASK", qty end
+		if mkt > 0 and (isInvSell or ctx.calcNetProfit(buyPrice, mkt, qty, info, ex) > 0) then return mkt, "EXACT_MKT", qty end
 		return nil, "WAIT_PROFITABLE_PRICE", qty
 	end
-	return math.max(1, adjFallback), isGodRoll and "LIST_GODROLL" or "LIST_TARGET", qty
+	return math.max(1, fallbackTarget), "LIST_TARGET", qty
 end
 
 function Algo.AnalyzeMarketCell(tag: string, st: any, ex: any?, pol: any, memCfg: any, learningDb: any, ctx: any): (any?, any?)
@@ -847,35 +751,20 @@ function Algo.AnalyzeMarketCell(tag: string, st: any, ex: any?, pol: any, memCfg
 	local info = ctx.parseKey(st.key); if not info then return nil, nil end
 	memCfg = memCfg or {}
 
-	local ask, bid = tonumber(st.ask) or 0, tonumber(st.bid) or 0
-	local mkt, rec, gui = tonumber(st.market) or 0, tonumber(st.recent) or 0, tonumber(st.guide) or 0
+	local ask, bid, mkt, rec, gui = tonumber(st.ask) or 0, tonumber(st.bid) or 0, tonumber(st.market) or 0, tonumber(st.recent) or 0, tonumber(st.guide) or 0
 	local listed, forSale, demandScore = tonumber(st.listed) or 0, tonumber(st.forSale) or 0, tonumber(st.demandScore) or 0
-	local churnPerHr = tonumber(st.churnPerHr) or 0
-	local realTradesPerHr = tonumber(st.realTradesPerHr) or 0
-	local unitsBoughtPerHr = math.max(tonumber(st.unitsBoughtPerHr) or 0, realTradesPerHr)
-	local gemVolPerHr = tonumber(st.gemVolPerHr) or 0
+	local churnPerHr, unitsBoughtPerHr, gemVolPerHr = tonumber(st.churnPerHr) or 0, tonumber(st.unitsBoughtPerHr) or 0, tonumber(st.gemVolPerHr) or 0
 	local hoursSupply, buyPressurePct = tonumber(st.hoursSupply) or 0, tonumber(st.buyPressurePct) or 50
 	local gVal, lVal = tonumber(st.g) or 0, tonumber(st.l) or 0
 	local staleAgeSec = math.max(0, os.time() - (tonumber(st.updatedAt) or os.time()))
 
-	local batchMkt = ctx.getBatchMarket and ctx.getBatchMarket(st.key, info.Kind, gVal) or nil
-	if mkt <= 0 and batchMkt and (tonumber(batchMkt.Price) or 0) > 0 then
-		mkt = tonumber(batchMkt.Price) or 0
-	end
-	local mktConf = st.mktConfidence or (batchMkt and batchMkt.Confidence) or nil
-	local srvTrades = tonumber(st.serverTradesTotal) or (batchMkt and tonumber(batchMkt.Trades)) or 0
-
 	local rarity, rarCol = Algo.ResolveRarity(info, ctx.PetsMod, ctx.EquipMod, ctx.DefsMod, ctx.MetaMod)
 	local category = Algo.ResolveCategory(info); local catCol = Algo.CATEGORY_COLORS[category] or Color3.fromRGB(220, 226, 240)
 	local hot = Algo.IsHot(st.key, info)
-	local staticGuide = ctx.getStaticGuide and ctx.getStaticGuide(st.key) or 0
-	local priorRef = (Algo.GetOnlinePrior(info, nil) > 0) and Algo.GetOnlinePrior(info, nil) or staticGuide
-	local liveRef = (mkt > 0 and mkt) or (rec > 0 and rec) or ((tonumber(st.emaMarket) or 0) > 0 and tonumber(st.emaMarket)) or (gui > 0 and gui) or 0
-	local batchGuide = ctx.getBatchGuide(st.key, info.Kind, gVal)
-	local fairRef = (liveRef > 0) and liveRef or ((batchGuide > 0) and batchGuide or staticGuide)
-	if fairRef <= 0 and info.Kind == "fungible" and priorRef > 0 then
-		fairRef = (ask > 0 and listed >= 25) and math.min(ask, priorRef) or math.floor(priorRef * 0.70)
-	end
+	local priorRef = (Algo.GetOnlinePrior(info) > 0) and Algo.GetOnlinePrior(info) or (ctx.getStaticGuide and ctx.getStaticGuide(st.key) or 0)
+	local liveRef = (mkt > 0 and mkt) or (rec > 0 and rec) or (gui > 0 and gui) or ((tonumber(st.emaMarket) or 0) > 0 and tonumber(st.emaMarket)) or 0
+	local fairRef = (liveRef > 0) and liveRef or ctx.getBatchGuide(st.key, info.Kind, gVal)
+	if fairRef <= 0 and info.Kind == "fungible" and priorRef > 0 then fairRef = (ask > 0 and listed >= 25) and math.min(ask, priorRef) or math.floor(priorRef * 0.70) end
 	if fairRef <= 0 and ask > 0 then fairRef = ask end
 
 	local ind = Algo.ComputeIndicators(st, math.max(1, fairRef))
@@ -910,7 +799,7 @@ function Algo.AnalyzeMarketCell(tag: string, st: any, ex: any?, pol: any, memCfg
 	local dispNet, dispFee, dispTax = ctx.calcNetProfit(dispBuy, dispSell, dispQty, info, ex)
 	local dispRoi = (dispBuy > 0) and (dispNet / math.max(1, dispBuy * dispQty) * 100) or 0
 	local _, dispEstSec = ctx.estimateSellTime(st, perf, dispSell, math.max(1, anchorFair), hot, pol.preset and pol.preset.timeScale or 1.0)
-	local dispScoreHr = (dispNet > 0) and ((dispNet * (demandScore / 100 + 0.2)) / math.max((dispEstSec + 20) / 3600, 0.08)) or 0
+	local dispScoreHr = (dispNet > 0) and ((dispNet * (demandScore / 100 + 0.2)) / math.max(dispEstSec / 3600, 0.08)) or 0
 	local thought, thoughtCol, thoughtDesc, blockSnipe = Algo.ClassifyThought(st, ind, anchorFair, hot, dispNet > 0)
 
 	local marketRow = {
@@ -918,21 +807,20 @@ function Algo.AnalyzeMarketCell(tag: string, st: any, ex: any?, pol: any, memCfg
 		rarity = rarity, rarCol = rarCol, category = category, catCol = catCol, g = gVal, l = lVal, qty = dispQty, hot = hot,
 		ask = ask, bid = bid, market = mkt, recent = rec, guide = gui, listed = listed, forSale = forSale, fairRef = anchorFair,
 		demandScore = demandScore, demandLabel = st.demandLabel or "LOW", demandCol = st.demandCol or Color3.fromRGB(255, 148, 68),
-		unitsBoughtPerHr = unitsBoughtPerHr, realTradesPerHr = realTradesPerHr, serverTradesTotal = srvTrades, mktConfidence = mktConf,
-		gemVolPerHr = gemVolPerHr, hoursSupply = hoursSupply, churnPerHr = churnPerHr, buyPressurePct = buyPressurePct,
+		unitsBoughtPerHr = unitsBoughtPerHr, gemVolPerHr = gemVolPerHr, hoursSupply = hoursSupply, churnPerHr = churnPerHr, buyPressurePct = buyPressurePct,
 		thought = thought, thoughtCol = thoughtCol, thoughtDesc = thoughtDesc, ind = ind,
 		buyPrice = dispBuy, sellPrice = dispSell, netProfit = dispNet, fee = dispFee, tax = dispTax, roiPct = dispRoi,
-		estCycleSec = dispEstSec + 20, scorePerHr = dispScoreHr, updatedAt = st.updatedAt or 0, stale = (staleAgeSec > 5400), xGrade = (xGradeTag ~= nil),
+		estCycleSec = dispEstSec, scorePerHr = dispScoreHr, updatedAt = st.updatedAt or 0, stale = (staleAgeSec > 5400), xGrade = (xGradeTag ~= nil),
 	}
 
 	if staleAgeSec > 5400 then return marketRow, nil end
-	if (st.samples or 0) <= 0 and ask <= 0 then return marketRow, nil end
 	if memCfg.rarityAllowBuy and memCfg.rarityAllowBuy[rarity] == false then return marketRow, nil end
 	if memCfg.categoryAllow and memCfg.categoryAllow[category] == false then return marketRow, nil end
 	if not pol.allowHighFee and (info.FeeClass == "unit" or info.FeeClass == "divine") then return marketRow, nil end
 	if remLimit <= 0 or os.time() < (perf.cooldownUntil or 0) then return marketRow, nil end
 	if ask > 0 and priorRef > 0 and ask > (priorRef * 2.5) then return marketRow, nil end
 
+	-- Custom User Price Target Snipe Override!
 	local customTarget = memCfg.priceTargets and memCfg.priceTargets[st.key] or nil
 	local targetMatched = (customTarget and customTarget.buyAt and ask > 0 and listed > 0 and ask <= customTarget.buyAt)
 
@@ -945,16 +833,16 @@ function Algo.AnalyzeMarketCell(tag: string, st: any, ex: any?, pol: any, memCfg
 	local minPrice = math.max(unitFee * 8, (pol.resolvedMode == "SAFE") and 8000 or 4000)
 	if not targetMatched and (anchorFair <= 0 or anchorFair < minPrice) then return marketRow, nil end
 
+	-- Ghost-Bid / Single-Scan Outlier Guard
 	local isOutlier = ((st.samples or 0) < 2) and ((bid > anchorFair * 1.55) or (ask > 0 and ask < anchorFair * 0.25))
 	if isOutlier and not targetMatched then return marketRow, nil end
 
-	local hasDemandProof = (bid > 0) or (mkt > 0 and rec > 0) or (mktConf == "high" and srvTrades >= 8) or (realTradesPerHr >= 1.0) or (demandScore >= 35) or hot or targetMatched
+	local hasDemandProof = (bid > 0) or (mkt > 0 and rec > 0) or (demandScore >= 35) or hot or targetMatched
 	local totals = (learningDb and learningDb.totals) or {}
 	local ucbExplore = 1.0 + math.min(0.25, 0.12 * math.sqrt(math.log(math.max(2, (totals.wins or 0) + (totals.losses or 0)) + 2) / math.max(1, totalTrades)))
 	local effMinRoi = hot and math.max(6.0, pol.minRoiPct - 3) or pol.minRoiPct
 	local cushion = math.max(pol.undercutCushion, math.min(0.12, sigma * 0.95))
 	local bpBoost = (buyPressurePct >= 60) and 1.14 or ((buyPressurePct <= 35) and 0.85 or 1.0)
-	local velBoost = math.clamp(0.95 + realTradesPerHr * 0.035, 0.95, 1.25)
 	local catBoost = (ctx.catMomentum and ctx.catMomentum[category]) or 1.0
 	local hrBoost = pol.hourBoost or 1.0
 	local timeScale = (pol.preset and pol.preset.timeScale) or 1.0
@@ -992,19 +880,18 @@ function Algo.AnalyzeMarketCell(tag: string, st: any, ex: any?, pol: any, memCfg
 
 		if (net > 0 and roi >= effMinRoi and cushionNet >= 0) or (targetMatched and net > 0) then
 			local pSell, estSellSec = ctx.estimateSellTime(st, perf, sellTarget, anchorFair, hot, timeScale)
-			local totalCycleSec = estSellSec + 20 -- account for 20s server ActiveAtMs pending lag
 			local ev = (net * pSell) - ((1 - pSell) * ask * qty * 0.04)
 			if ev > 0 then
-				local mult = (ind.squeeze and 1.25 or 1.0) * (xGradeTag and 1.18 or 1.0) * (targetMatched and 1.40 or 1.0) * ((pol.overdrive and totalCycleSec <= 900) and 1.12 or 1.0)
-				local score = (ev / math.max(totalCycleSec / 3600, 0.06)) * mult * ucbExplore * bpBoost * velBoost * catBoost * hrBoost
+				local mult = (ind.squeeze and 1.25 or 1.0) * (xGradeTag and 1.18 or 1.0) * (targetMatched and 1.40 or 1.0) * ((pol.overdrive and estSellSec <= 900) and 1.12 or 1.0)
+				local score = (ev / math.max(estSellSec / 3600, 0.06)) * mult * ucbExplore * bpBoost * catBoost * hrBoost
 				if not bestCand or score > bestCand.scorePerHr then
 					bestCand = table.clone(marketRow)
 					bestCand.qty = qty; bestCand.action = "SNIPE"
 					bestCand.strategyTag = xGradeTag or (ind.bottomReversal and "SNIPER" or (ind.atrPct <= 9.5 and demandScore >= 45 and "STEADY" or "REACTIVE"))
 					bestCand.actionLabel = targetMatched and "TARGET SNIPE" or (ind.squeeze and "SQUEEZE BUY" or (xGradeTag and "X-GRADE SNIPE" or "EXACT ASK BUY"))
 					bestCand.buyPrice = ask; bestCand.sellPrice = sellTarget; bestCand.netProfit = net; bestCand.fee = fee; bestCand.tax = tax
-					bestCand.roiPct = roi; bestCand.pFill = pSell; bestCand.estCycleSec = totalCycleSec; bestCand.scorePerHr = score
-					bestCand.maxAllowedSpend = math.max(1000, math.floor((ctx.usableBudget or 0) * kFrac)); bestCand.isSlow = (totalCycleSec >= 2400)
+					bestCand.roiPct = roi; bestCand.pFill = pSell; bestCand.estCycleSec = estSellSec; bestCand.scorePerHr = score
+					bestCand.maxAllowedSpend = math.max(1000, math.floor((ctx.usableBudget or 0) * kFrac)); bestCand.isSlow = (estSellSec >= 2400)
 				end
 			end
 		end
@@ -1037,11 +924,11 @@ function Algo.AnalyzeMarketCell(tag: string, st: any, ex: any?, pol: any, memCfg
 			if net > 0 and roi >= effMinRoi and cushionNet >= 0 then
 				local pBid, estBidSec = ctx.estimateBidAccept(st, perf, targetBid, anchorFair, hot)
 				local pSell, estSellSec = ctx.estimateSellTime(st, perf, exitSell, anchorFair, hot, timeScale)
-				local totalSec = estBidSec + estSellSec + 20
+				local totalSec = estBidSec + estSellSec
 				local ev = (net * pBid * pSell) - ((1 - pSell) * targetBid * qty * 0.03)
 				if ev > 0 then
 					local sTag = (ind.atrPct <= 9.5 and demandScore >= 45 and (targetBid * qty) <= (ctx.usableBudget or 0) * 0.26) and "STEADY" or "PROFIT"
-					local score = (ev / math.max(totalSec / 3600, 0.08)) * ((bid > 0 and (bid / targetBid) >= 0.90) and 1.18 or 1.0) * (((perf.bidFills or 0) >= 2) and 1.15 or 1.0) * ucbExplore * bpBoost * velBoost * catBoost * hrBoost
+					local score = (ev / math.max(totalSec / 3600, 0.08)) * ((bid > 0 and (bid / targetBid) >= 0.90) and 1.18 or 1.0) * (((perf.bidFills or 0) >= 2) and 1.15 or 1.0) * ucbExplore * bpBoost * catBoost * hrBoost
 					if not bestCand or score > bestCand.scorePerHr then
 						bestCand = table.clone(marketRow)
 						bestCand.qty = qty; bestCand.action = "BID"; bestCand.strategyTag = sTag; bestCand.actionLabel = (sTag == "STEADY") and "STEADY BID" or "PROFIT BID"
@@ -1075,7 +962,7 @@ function Algo.PickNextCandidate(rankedOpps: { any }, activeByKey: { [string]: bo
 end
 
 -- ============================================================================
--- 8. Live Condition-Driven Active Slot Evaluator + IsWaiting / Expiry / Reprice Brake
+-- 8. Live Condition-Driven Active Slot Evaluator + Anti-Bot-War Reprice Brake
 -- ============================================================================
 function Algo.EvaluateActivePosition(off: any, pos: any, st: any?, ex: any?, pol: any, topOpp: any?, slotsFull: boolean, nowMsec: number, ctx: any): (string?, number?, string?)
 	if not off or (off.Status ~= "open" and off.Status ~= "pending") then return nil, nil, nil end
@@ -1087,13 +974,6 @@ function Algo.EvaluateActivePosition(off: any, pos: any, st: any?, ex: any?, pol
 	local dScore, fairRef = st and (tonumber(st.demandScore) or 35) or 35, (mkt > 0 and mkt) or (ask > 0 and ask) or (pos and pos.targetSell) or off.Price
 
 	if off.Side == "buy" and (off.Filled or 0) < (off.Qty or 1) and (off.ItemsBox or 0) == 0 and off.Status == "open" then
-		-- Escape frozen 4-hour rolling buy-limit stalls (IsWaiting == true)
-		if off.IsWaiting and inTradeSec >= 45 and (slotsFull or inTradeSec >= 90) then
-			return "CANCEL_BUY", nil, "Blocked by 4h buy limit (IsWaiting)"
-		end
-		if type(off.ExpiresAtMs) == "number" and (off.ExpiresAtMs - nowMsec) <= 60000 and inTradeSec >= 60 then
-			return "CANCEL_BUY", nil, "Buy offer near server expiry"
-		end
 		if st and (st.samples or 0) >= 2 then
 			local ind = Algo.ComputeIndicators(st, math.max(1, fairRef))
 			local thought, _, _, bearish = Algo.ClassifyThought(st, ind, fairRef, Algo.IsHot(off.ItemKey, info), true)
@@ -1114,9 +994,8 @@ function Algo.EvaluateActivePosition(off: any, pos: any, st: any?, ex: any?, pol
 		local activeMs = pos.activeAtMs or off.ActiveAtMs or createdMs; if nowMsec < activeMs then return nil, nil, nil end
 		local activeSec, qty = (nowMsec - activeMs) / 1000, math.max(1, (off.Qty or 1) - (off.Filled or 0))
 		local minRepriceNet = math.max(400, math.floor(pos.buyPrice * qty * 0.04))
-		local isGodRoll = (info.Type == "gear" and type(pos.quality) == "number" and pos.quality >= 0.85)
 
-		if bid > 0 and bid < off.Price and not isGodRoll then
+		if bid > 0 and bid < off.Price then
 			local bidNet = ctx.calcNetProfit(pos.buyPrice, bid, qty, info, ex)
 			local roiBid = (pos.buyPrice > 0) and (bidNet / (pos.buyPrice * qty) * 100) or 100
 			if pos.isInvSell or (bidNet >= minRepriceNet and roiBid >= math.max(5, (pol.minRoiPct or 8) * 0.65)) then
@@ -1140,7 +1019,7 @@ function Algo.EvaluateActivePosition(off: any, pos: any, st: any?, ex: any?, pol
 			end
 		end
 
-		if slotsFull and not pos.isInvSell and not isGodRoll and topOpp and pol.allowOppGrab ~= false and activeSec >= 300 and topOpp.key ~= off.ItemKey and bid > 0 then
+		if slotsFull and not pos.isInvSell and topOpp and pol.allowOppGrab ~= false and activeSec >= 300 and topOpp.key ~= off.ItemKey and bid > 0 then
 			local curEstRate = (pos.predNet and pos.predSellSec) and (pos.predNet / math.max(pos.predSellSec / 3600, 0.25)) or 0
 			if topOpp.scorePerHr >= math.max(25000, curEstRate * 1.9) and bid >= math.floor(pos.buyPrice * (1 - (pol.maxStopLossPct or 6) / 100)) and bid < off.Price then
 				return "REPRICE_SELL", bid, "Opp Grab Exit -> " .. topOpp.name
